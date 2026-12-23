@@ -134,6 +134,9 @@ jobs:
             cp src-tauri/binaries/novaclip-api-universal-apple-darwin src-tauri/binaries/novaclip-api-x86_64-apple-darwin
             ls -lh src-tauri/binaries/
           elif [[ "${{ matrix.platform }}" == "windows-latest" ]]; then
+            # ort-sys copies DirectML.dll into these folders and panics if they are missing.
+            OUT=backend/target/${{ matrix.target }}/release
+            mkdir -p "$OUT/examples" "$OUT/deps" "$OUT/build/examples" "$OUT/build/deps"
             cargo build --release --target ${{ matrix.target }} -p novaclip-api --manifest-path backend/Cargo.toml --features full
             mkdir -p src-tauri/binaries
             cp backend/target/${{ matrix.target }}/release/novaclip-api.exe src-tauri/binaries/novaclip-api-${{ matrix.target }}.exe
