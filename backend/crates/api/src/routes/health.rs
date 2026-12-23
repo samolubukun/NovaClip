@@ -11,7 +11,7 @@ pub fn health_router() -> Router<AppState> {
 async fn root() -> Json<serde_json::Value> {
     Json(json!({
         "name": "NovaClip API",
-        "version": "0.1.0",
+        "version": "0.1.1",
         "docs": "/health"
     }))
 }

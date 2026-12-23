@@ -1,6 +1,6 @@
 [package]
 name = "novaclip-desktop"
-version = "0.1.0"
+version = "0.1.1"
 description = "NovaClip Desktop - One toolkit for every kind of video - clipping, AI creation, agentic editing, repurposing, and packaging."
 authors = ["Samuel Olubukun"]
 edition = "2021"
