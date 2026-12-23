@@ -1,3 +1,5 @@
+import { API_BASE } from "@/lib/api";
+
 export interface ProgressEvent {
   task_id: string;
   percent: number;
@@ -17,7 +19,7 @@ export function createTaskSSE(
   onComplete: () => void,
   onError: (msg: string) => void,
 ): EventSource {
-  const url = `/tasks/${taskId}/progress`;
+  const url = `${API_BASE}/tasks/${taskId}/progress`;
   const es = new EventSource(url);
 
   es.addEventListener("progress", (e: MessageEvent) => {

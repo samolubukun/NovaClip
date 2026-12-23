@@ -89,6 +89,12 @@ pub struct GeneratedClip {
     pub hook_type: Option<String>,
     pub hook_title: Option<String>,
     pub reasoning: Option<String>,
+    /// Copy without burned-in captions, when one was kept
+    #[serde(skip_serializing)]
+    pub clean_path: Option<String>,
+    /// JSON word timings relative to the clip start
+    #[serde(skip_serializing)]
+    pub words_json: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

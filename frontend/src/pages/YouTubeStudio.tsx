@@ -1,3 +1,4 @@
+import { API_BASE } from "@/lib/api";
 import { useState } from "react";
 import { motion } from "framer-motion";
 import {
@@ -74,7 +75,7 @@ export default function YouTubeStudio() {
       if (bgFile) fd.append("bg_image", bgFile);
       fd.append("image_model", thumbImageModel);
       if (geminiKey) fd.append("api_key", geminiKey);
-      const res = await fetch("/youtube/generate-thumbnail", { method: "POST", body: fd });
+      const res = await fetch(`${API_BASE}/youtube/generate-thumbnail`, { method: "POST", body: fd });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Thumbnail generation failed");
       setThumbResults(data.thumbnails || []);
@@ -110,7 +111,7 @@ export default function YouTubeStudio() {
       fd.append("count", String(titleCount));
       fd.append("llm_provider", selectedModel);
       if (geminiKey) fd.append("api_key", geminiKey);
-      const res = await fetch("/youtube/generate-titles", { method: "POST", body: fd });
+      const res = await fetch(`${API_BASE}/youtube/generate-titles`, { method: "POST", body: fd });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Title generation failed");
       setTitles(data.titles || []);
@@ -131,7 +132,7 @@ export default function YouTubeStudio() {
     setTitleChatInput("");
     setTitleChat(prev => [...prev, { role: "user", text: input }]);
     try {
-      const res = await fetch("/youtube/refine-titles", {
+      const res = await fetch(`${API_BASE}/youtube/refine-titles`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -165,7 +166,7 @@ export default function YouTubeStudio() {
       if (descVideoFile) fd.append("video_file", descVideoFile);
       fd.append("llm_provider", selectedModel);
       if (geminiKey) fd.append("api_key", geminiKey);
-      const res = await fetch("/youtube/generate-description", { method: "POST", body: fd });
+      const res = await fetch(`${API_BASE}/youtube/generate-description`, { method: "POST", body: fd });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Description generation failed");
       setDescription(data.description || "");

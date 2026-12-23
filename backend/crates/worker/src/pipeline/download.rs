@@ -4,21 +4,28 @@ use tracing::info;
 
 /// Download a YouTube video using yt-dlp and return the local file path.
 pub async fn download_youtube(url: &str, temp_dir: &str) -> Result<PathBuf> {
+    let is_web_url = url::Url::parse(url)
+        .map(|u| matches!(u.scheme(), "http" | "https"))
+        .unwrap_or(false);
+    if !is_web_url {
+        anyhow::bail!("Only http and https video URLs are supported");
+    }
     tokio::fs::create_dir_all(temp_dir).await?;
 
     // Extract video ID for filename
-    let video_id = extract_video_id(url).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let video_id = extract_video_id(url)
+        .filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let output_template = format!("{}/{}.%(ext)s", temp_dir, video_id);
 
     info!("Downloading YouTube video: {}", url);
 
-    let cur_ytdlp = std::env::current_dir().unwrap_or_default().join("yt-dlp.exe");
-    let temp_ytdlp = Path::new(temp_dir).join("yt-dlp.exe");
-
-    let ytdlp_cmd = if cur_ytdlp.exists() {
-        cur_ytdlp.to_string_lossy().to_string()
-    } else if temp_ytdlp.exists() {
-        temp_ytdlp.to_string_lossy().to_string()
+    let local_exe = std::env::current_dir().unwrap_or_default().join("yt-dlp.exe");
+    let venv_exe = crate::pipeline::paths::venv_bin("yt-dlp");
+    let ytdlp_cmd = if venv_exe.exists() {
+        venv_exe.to_string_lossy().to_string()
+    } else if cfg!(target_os = "windows") && local_exe.exists() {
+        local_exe.to_string_lossy().to_string()
     } else {
         "yt-dlp".to_string()
     };
@@ -36,8 +43,8 @@ pub async fn download_youtube(url: &str, temp_dir: &str) -> Result<PathBuf> {
             "--http-chunk-size", "10M",
             "--quiet",
             "--no-warnings",
-            "--no-check-certificate",
             "--add-header", "User-Agent:Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            "--",
             url,
         ])
         .output()
@@ -73,7 +80,9 @@ pub async fn download_youtube(url: &str, temp_dir: &str) -> Result<PathBuf> {
 /// Resolve an uploaded video path (upload://filename -> actual path)
 pub fn resolve_upload_path(url: &str, temp_dir: &str) -> PathBuf {
     let filename = url.strip_prefix("upload://").unwrap_or(url);
-    PathBuf::from(format!("{}/uploads/{}", temp_dir, filename))
+    // Keep only the file name so "upload://../.." cannot escape the uploads folder.
+    let name = Path::new(filename).file_name().unwrap_or_default();
+    Path::new(temp_dir).join("uploads").join(name)
 }
 
 fn extract_video_id(url: &str) -> Option<String> {
@@ -128,4 +137,21 @@ pub async fn get_video_duration(video_path: &Path) -> Result<f64> {
         .output().await?;
     let s = String::from_utf8_lossy(&output.stdout);
     Ok(s.trim().parse::<f64>().unwrap_or(0.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{download_youtube, resolve_upload_path};
+    use std::path::Path;
+
+    #[test]
+    fn upload_paths_cannot_leave_the_uploads_folder() {
+        let path = resolve_upload_path("upload://../../secret.mp4", "temp");
+        assert_eq!(path, Path::new("temp").join("uploads").join("secret.mp4"));
+    }
+
+    #[tokio::test]
+    async fn option_like_urls_are_rejected() {
+        assert!(download_youtube("--version", "temp").await.is_err());
+    }
 }

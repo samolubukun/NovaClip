@@ -124,25 +124,14 @@ impl StudioScraper {
         }
 
         // Call the Python Pinterest scraper script
-        let script_path = std::env::current_dir()
-            .unwrap_or_else(|_| PathBuf::from("."))
-            .join("pinterest_scraper.py");
-
-        // Try common locations for the script
-        let script = if script_path.exists() {
-            script_path
-        } else {
-            let alt = PathBuf::from("pinterest_scraper.py");
-            if alt.exists() { alt }
-            else {
-                anyhow::bail!("pinterest_scraper.py not found — cannot scrape Pinterest");
-            }
-        };
+        let script = crate::pipeline::paths::script("pinterest_scraper.py");
+        if !script.exists() {
+            anyhow::bail!("pinterest_scraper.py not found — cannot scrape Pinterest");
+        }
 
         let mt = if is_video { "video" } else { "photo" };
 
-        let venv_python = PathBuf::from("novaclip_reframe").join("venv").join("Scripts").join("python.exe");
-        let python_bin = if venv_python.exists() { venv_python } else { PathBuf::from("python") };
+        let python_bin = crate::pipeline::paths::python();
 
         let output = Command::new(&python_bin)
             .arg(script.to_str().unwrap())

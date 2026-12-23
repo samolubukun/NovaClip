@@ -7,7 +7,7 @@ services:
       dockerfile: Dockerfile
       target: api
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     environment:
       DATABASE_URL: sqlite:///app/data/novaclip.db
       GEMINI_API_KEY: ${GEMINI_API_KEY}
@@ -36,7 +36,7 @@ services:
       context: ./frontend
       dockerfile: Dockerfile
     ports:
-      - "3000:80"
+      - "127.0.0.1:3000:80"
     depends_on:
       - api
 

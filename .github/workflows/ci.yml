@@ -9,7 +9,8 @@ on:
 
 jobs:
   lint-and-check:
-    runs-on: ubuntu-latest
+    # whisper-rs-sys 0.13 generates invalid bindings with the newer clang on ubuntu-latest.
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -30,6 +31,12 @@ jobs:
 
       - name: Backend cargo check
         run: cargo check -p novaclip-api -p novaclip-worker
+        working-directory: backend
+
+      - name: Backend tests
+        run: |
+          cargo test -p novaclip-api
+          cargo test -p novaclip-worker --lib --no-default-features
         working-directory: backend
 
       - name: Frontend build (smoke)

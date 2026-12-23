@@ -15,6 +15,8 @@ use std::time::Duration;
 use uuid::Uuid;
 
 use axum::response::sse::{Event, KeepAlive};
+use axum::extract::DefaultBodyLimit;
+use novaclip_worker::pipeline::edit;
 use crate::state::AppState;
 use novaclip_db::{GeneratedClip, Task};
 
@@ -31,10 +33,9 @@ pub fn tasks_router() -> Router<AppState> {
         .route("/tasks/{id}/settings", post(apply_settings))
         .route("/tasks/{id}/clips/{clip_id}", delete(delete_clip).patch(trim_clip))
         .route("/tasks/{id}/clips/{clip_id}/split", post(split_clip))
-        .route("/tasks/{id}/clips/{clip_id}/regenerate", post(regenerate_clip))
         .route("/tasks/{id}/clips/{clip_id}/captions", patch(update_captions))
         .route("/tasks/{id}/clips/merge", post(merge_clips))
-        .route("/tasks/{id}/watermark", post(upload_watermark))
+        .route("/tasks/{id}/watermark", post(upload_watermark).layer(DefaultBodyLimit::max(20 * 1024 * 1024)))
         .route("/tasks/ai-prompt", post(ai_prompt_handler))
         .route("/tasks/ai-prompt/chat", post(ai_chat_handler))
         .route("/tasks/{id}/approve-edit-plan", post(approve_edit_plan))
@@ -461,6 +462,30 @@ async fn create_task(
     })))
 }
 
+/// Parse a stored payload, leaving out any API keys saved with it.
+fn public_payload(raw: Option<&str>) -> Option<Value> {
+    fn scrub(value: &mut Value) {
+        match value {
+            Value::Object(map) => {
+                map.retain(|k, _| {
+                    let k = k.to_ascii_lowercase();
+                    !(k == "api_keys" || k == "api_key" || k.ends_with("_api_key") || k.ends_with("_key"))
+                });
+                map.values_mut().for_each(scrub);
+            }
+            Value::Array(items) => items.iter_mut().for_each(scrub),
+            _ => {}
+        }
+    }
+    let mut value: Value = serde_json::from_str(raw?).ok()?;
+    scrub(&mut value);
+    Some(value)
+}
+
+fn bad_request(e: anyhow::Error) -> (StatusCode, Json<Value>) {
+    (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()})))
+}
+
 async fn get_task(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
@@ -510,11 +535,11 @@ async fn get_task(
         "translate_language": task.translate_language,
         "stage_timings": stage_timings,
         "error_message": task.error_message,
-        "studio_payload": task.studio_payload.as_deref().and_then(|s| serde_json::from_str::<Value>(s).ok()),
-        "novaedit_payload": task.novaedit_payload.as_deref().and_then(|s| serde_json::from_str::<Value>(s).ok()),
+        "studio_payload": public_payload(task.studio_payload.as_deref()),
+        "novaedit_payload": public_payload(task.novaedit_payload.as_deref()),
         "edit_plan": task.edit_plan.as_deref().and_then(|s| serde_json::from_str::<Value>(s).ok()),
         "review_score": task.review_score.as_deref().and_then(|s| serde_json::from_str::<Value>(s).ok()),
-        "repurpose_payload": task.repurpose_payload.as_deref().and_then(|s| serde_json::from_str::<Value>(s).ok()),
+        "repurpose_payload": public_payload(task.repurpose_payload.as_deref()),
         "repurpose_result": task.repurpose_result.as_deref().and_then(|s| serde_json::from_str::<Value>(s).ok()),
         "highlight_color": task.highlight_color,
         "caption_animation": task.caption_animation,
@@ -882,6 +907,7 @@ async fn delete_task(
         .execute(&state.db)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
+    tokio::fs::remove_dir_all(PathBuf::from(&state.config.output_dir).join(id.to_string())).await.ok();
     Ok(Json(json!({"message": "Task deleted"})))
 }
 
@@ -953,8 +979,8 @@ async fn ai_prompt_handler(
         "generationConfig": {"temperature": 0.2, "maxOutputTokens": 1024, "responseMimeType": "application/json"}
     });
 
-    let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}", gemini_model, gemini_key);
-    let resp = reqwest::Client::new().post(&url).json(&body)
+    let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent", gemini_model);
+    let resp = reqwest::Client::new().post(&url).header("x-goog-api-key", &*gemini_key).json(&body)
         .timeout(std::time::Duration::from_secs(30))
         .send().await
         .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({"error": format!("Gemini error: {}", e)}))))?;
@@ -1099,8 +1125,8 @@ async fn ai_chat_handler(
         "generationConfig": {"temperature": 0.3, "maxOutputTokens": 2048, "responseMimeType": "application/json"}
     });
 
-    let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}", gemini_model, gemini_key);
-    let resp = reqwest::Client::new().post(&url).json(&body)
+    let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent", gemini_model);
+    let resp = reqwest::Client::new().post(&url).header("x-goog-api-key", &*gemini_key).json(&body)
         .timeout(std::time::Duration::from_secs(30))
         .send().await
         .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({"error": format!("Gemini error: {}", e)}))))?;
@@ -1206,10 +1232,14 @@ async fn resume_task(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let _task = sqlx::query_as::<_, Task>("SELECT * FROM tasks WHERE id = ?")
+    let task = sqlx::query_as::<_, Task>("SELECT * FROM tasks WHERE id = ?")
         .bind(id.to_string()).fetch_optional(&state.db).await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?
         .ok_or_else(|| (StatusCode::NOT_FOUND, Json(json!({"error": "Task not found"}))))?;
+
+    if task.status == "queued" || task.status == "processing" {
+        return Err((StatusCode::CONFLICT, Json(json!({"error": "Task is already running"}))));
+    }
 
     sqlx::query(
         "UPDATE tasks SET status = 'queued', cancel_requested = 0, progress = 0, \
@@ -1250,7 +1280,7 @@ async fn apply_settings(
     Path(id): Path<Uuid>,
     Json(req): Json<ApplySettingsRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let font_color = normalize_color(req.font_color.as_deref().unwrap_or("#FFFFFF"));
+    let font_color = req.font_color.as_deref().map(normalize_color);
     let reframe_layout = req.reframe_layout.clone().filter(|v| v == "split" || v == "auto");
     let speaker_active_switch = req.speaker_active_switch.map(|v| if v { 1 } else { 0 });
     let split_divider = req.split_divider.map(|v| if v { 1 } else { 0 });
@@ -1258,7 +1288,7 @@ async fn apply_settings(
         r#"UPDATE tasks SET
             font_family = COALESCE(?, font_family),
             font_size = COALESCE(?, font_size),
-            font_color = ?,
+            font_color = COALESCE(?, font_color),
             caption_template = COALESCE(?, caption_template),
             include_broll = COALESCE(?, include_broll),
             add_subtitles = COALESCE(?, add_subtitles),
@@ -1278,7 +1308,7 @@ async fn apply_settings(
     )
     .bind(req.font_family)
     .bind(req.font_size)
-    .bind(&font_color)
+    .bind(font_color)
     .bind(req.caption_template)
     .bind(req.include_broll)
     .bind(req.add_subtitles)
@@ -1321,50 +1351,12 @@ async fn trim_clip(
     Path((task_id, clip_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<TrimRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let clip = sqlx::query_as::<_, novaclip_db::GeneratedClip>(
-        "SELECT * FROM generated_clips WHERE id = ? AND task_id = ?"
-    )
-    .bind(clip_id.to_string())
-    .bind(task_id.to_string())
-    .fetch_optional(&state.db)
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?
-    .ok_or_else(|| (StatusCode::NOT_FOUND, Json(json!({"error": "Clip not found"}))))?;
-
-    let start_offset = req.start_offset.unwrap_or(0.0).max(0.0);
-    let end_offset = req.end_offset.unwrap_or(0.0).max(0.0);
-    let input = std::path::Path::new(&clip.file_path);
-    let output_dir = input.parent().unwrap_or(std::path::Path::new("."));
-    let output_name = format!("trim_{}.mp4", uuid::Uuid::new_v4().to_string().replace("-", ""));
-    let output_path = output_dir.join(&output_name);
-
-    let duration = clip.duration - start_offset - end_offset;
-    if duration <= 0.0 {
-        return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "Trim would produce empty clip"}))));
-    }
-
-    let status = tokio::process::Command::new("ffmpeg")
-        .args(["-y", "-ss", &start_offset.to_string(), "-i", &clip.file_path,
-               "-t", &duration.to_string(), "-c:v", "libx264", "-crf", "18",
-               "-preset", "fast", "-c:a", "aac", output_path.to_str().unwrap()])
-        .status().await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
-
-    if !status.success() {
-        return Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "FFmpeg trim failed"}))));
-    }
-
-    sqlx::query(
-        "UPDATE generated_clips SET file_path = ?, filename = ?, duration = ?, updated_at = datetime('now') WHERE id = ?"
-    )
-    .bind(output_path.to_str().unwrap())
-    .bind(&output_name)
-    .bind(duration)
-    .bind(clip_id.to_string())
-    .execute(&state.db)
-    .await
-    .ok();
-
+    let clip = edit::get_clip(&state.db, &task_id.to_string(), &clip_id.to_string())
+        .await
+        .map_err(bad_request)?;
+    let (duration, _) = edit::trim(&state.db, &clip, req.start_offset.unwrap_or(0.0), req.end_offset.unwrap_or(0.0))
+        .await
+        .map_err(bad_request)?;
     Ok(Json(json!({"message": "Clip trimmed", "duration": duration})))
 }
 
@@ -1372,32 +1364,43 @@ async fn trim_clip(
 struct SplitRequest { split_time: f64 }
 
 async fn split_clip(
-    State(_state): State<AppState>,
-    Path((_task_id, _clip_id)): Path<(Uuid, Uuid)>,
+    State(state): State<AppState>,
+    Path((task_id, clip_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<SplitRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    Ok(Json(json!({"message": "Split queued", "split_time": req.split_time})))
-}
-
-async fn regenerate_clip(
-    State(_state): State<AppState>,
-    Path((_task_id, _clip_id)): Path<(Uuid, Uuid)>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    Ok(Json(json!({"message": "Regenerate queued"})))
+    let clip = edit::get_clip(&state.db, &task_id.to_string(), &clip_id.to_string())
+        .await
+        .map_err(bad_request)?;
+    let new_id = edit::split(&state.db, &clip, req.split_time).await.map_err(bad_request)?;
+    Ok(Json(json!({"message": "Clip split", "clip_ids": [new_id, clip.id]})))
 }
 
 #[derive(Deserialize)]
 struct CaptionsRequest {
     caption_text: Option<String>,
     position: Option<String>,
-    highlight_words: Option<Vec<String>>,
 }
 
 async fn update_captions(
-    State(_state): State<AppState>,
-    Path((_task_id, _clip_id)): Path<(Uuid, Uuid)>,
-    Json(_req): Json<CaptionsRequest>,
+    State(state): State<AppState>,
+    Path((task_id, clip_id)): Path<(Uuid, Uuid)>,
+    Json(req): Json<CaptionsRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let task = edit::get_task(&state.db, &task_id.to_string()).await.map_err(bad_request)?;
+    let clip = edit::get_clip(&state.db, &task.id, &clip_id.to_string())
+        .await
+        .map_err(bad_request)?;
+    let position_y_frac = req.position.as_deref().map(|p| match p {
+        "top" => 0.15,
+        "middle" => 0.5,
+        _ => 0.80,
+    });
+    let options = edit::CaptionOptions {
+        text: req.caption_text.filter(|t| !t.trim().is_empty()),
+        position_y_frac,
+        ..Default::default()
+    };
+    edit::recaption(&state.db, &task, &clip, options).await.map_err(bad_request)?;
     Ok(Json(json!({"message": "Captions updated"})))
 }
 
@@ -1405,11 +1408,13 @@ async fn update_captions(
 struct MergeRequest { clip_ids: Vec<Uuid> }
 
 async fn merge_clips(
-    State(_state): State<AppState>,
-    Path(_task_id): Path<Uuid>,
+    State(state): State<AppState>,
+    Path(task_id): Path<Uuid>,
     Json(req): Json<MergeRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    Ok(Json(json!({"message": "Merge queued", "clip_ids": req.clip_ids})))
+    let ids: Vec<String> = req.clip_ids.iter().map(Uuid::to_string).collect();
+    let new_id = edit::merge(&state.db, &task_id.to_string(), &ids).await.map_err(bad_request)?;
+    Ok(Json(json!({"message": "Clips merged", "clip_id": new_id})))
 }
 
 async fn download_all_clips(
@@ -1434,10 +1439,8 @@ async fn download_all_clips(
         let options = zip::write::FileOptions::<()>::default()
             .compression_method(zip::CompressionMethod::Stored);
 
-        let output_dir = std::path::PathBuf::from(&state.config.output_dir).join(&id);
-
         for (i, clip) in clips.iter().enumerate() {
-            let file_path = output_dir.join(&clip.filename);
+            let file_path = PathBuf::from(&clip.file_path);
             if file_path.exists() {
                 if let Ok(file_data) = std::fs::read(&file_path) {
                     let zip_filename = format!("clip_{:02}_{}.mp4", i + 1, &clip.id[..8.min(clip.id.len())]);
@@ -1572,13 +1575,10 @@ async fn analyze_product(
         "generationConfig": {"temperature": 0.8, "maxOutputTokens": 2048, "responseMimeType": "application/json"}
     });
 
-    let url = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
-        gemini_model, gemini_key
-    );
+    let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent", gemini_model);
 
     let client = reqwest::Client::new();
-    let resp = client.post(&url).json(&body)
+    let resp = client.post(&url).header("x-goog-api-key", &*gemini_key).json(&body)
         .timeout(std::time::Duration::from_secs(45))
         .send().await
         .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({"error": format!("Gemini error: {}", e)}))))?;
@@ -1757,9 +1757,7 @@ async fn upload_watermark(
         return Err((StatusCode::NOT_FOUND, Json(json!({"error": "Task not found"}))));
     }
 
-    let output_dir = PathBuf::from(
-        std::env::var("OUTPUT_DIR").unwrap_or_else(|_| "outputs".into())
-    ).join(&id_str);
+    let output_dir = PathBuf::from(&state.config.output_dir).join(&id_str);
     tokio::fs::create_dir_all(&output_dir).await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("Failed to create directory: {}", e)}))))?;
 
@@ -1772,6 +1770,7 @@ async fn upload_watermark(
             let p = PathBuf::from(&file_name);
             let ext = p.extension()
                 .and_then(|e| e.to_str())
+                .filter(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp"))
                 .unwrap_or("png");
             let dest = output_dir.join(format!("watermark.{}", ext));
             let data = field.bytes().await
@@ -1796,5 +1795,17 @@ async fn upload_watermark(
             Ok(Json(json!({"message": "Watermark uploaded", "path": path})))
         }
         None => Err((StatusCode::BAD_REQUEST, Json(json!({"error": "No watermark file found in upload. Use field name 'watermark'."})))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::public_payload;
+
+    #[test]
+    fn stored_api_keys_are_never_returned() {
+        let raw = r#"{"script":"hi","api_keys":{"gemini_key":"a"},"nested":[{"uploadpost_key":"b","voice":"c"}]}"#;
+        let shown = public_payload(Some(raw)).unwrap();
+        assert_eq!(shown, serde_json::json!({"script": "hi", "nested": [{"voice": "c"}]}));
     }
 }

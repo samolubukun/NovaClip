@@ -84,17 +84,14 @@ Example:
             Ok(res.iter().map(|item| item.sentence.clone()).collect::<Vec<_>>().join(" "))
         } else {
             let model = if self.provider_or_model.is_empty() { Self::GEMINI_DEFAULT_MODEL } else { &self.provider_or_model };
-            let url = format!(
-                "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
-                model, self.api_key
-            );
+            let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent", model);
 
             let body = json!({
                 "contents": [{"role": "user", "parts": [{"text": prompt}]}]
             });
 
             let client = Client::new();
-            let response = client.post(&url).json(&body).send().await.context("Gemini script gen request failed")?;
+            let response = client.post(&url).header("x-goog-api-key", &*self.api_key).json(&body).send().await.context("Gemini script gen request failed")?;
             let resp: Value = response.json().await.context("Failed to parse Gemini response")?;
             if let Some(err) = Self::gemini_error(&resp) {
                 anyhow::bail!("Gemini API error: {}", err);
@@ -106,10 +103,7 @@ Example:
 
     async fn call_gemini(&self, system_prompt: &str, user_text: &str) -> Result<Vec<ScriptItem>> {
         let model = if self.provider_or_model.is_empty() { Self::GEMINI_DEFAULT_MODEL } else { &self.provider_or_model };
-        let url = format!(
-            "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
-            model, self.api_key
-        );
+        let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent", model);
 
         let body = json!({
             "systemInstruction": {"parts": [{"text": system_prompt}]},
@@ -118,7 +112,7 @@ Example:
         });
 
         let client = Client::new();
-        let response = client.post(&url).json(&body).send().await.context("Gemini decompose request failed")?;
+        let response = client.post(&url).header("x-goog-api-key", &*self.api_key).json(&body).send().await.context("Gemini decompose request failed")?;
         let resp: Value = response.json().await.context("Failed to parse Gemini response")?;
         if let Some(err) = Self::gemini_error(&resp) {
             anyhow::bail!("Gemini API error: {}", err);
@@ -215,17 +209,14 @@ Return only JSON: {\"clips\":[{\"index\":0,\"prompt\":\"...\"}]}";
 
     async fn call_gemini_prompt(&self, system_prompt: &str, user_text: &str) -> Result<Value> {
         let model = if self.provider_or_model.is_empty() { Self::GEMINI_DEFAULT_MODEL } else { &self.provider_or_model };
-        let url = format!(
-            "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
-            model, self.api_key
-        );
+        let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent", model);
         let body = json!({
             "systemInstruction": {"parts": [{"text": system_prompt}]},
             "contents": [{"role": "user", "parts": [{"text": user_text}]}],
             "generationConfig": {"temperature": 0.7, "responseMimeType": "application/json"}
         });
         let client = Client::new();
-        let response = client.post(&url).json(&body).send().await.context("Gemini prompt request failed")?;
+        let response = client.post(&url).header("x-goog-api-key", &*self.api_key).json(&body).send().await.context("Gemini prompt request failed")?;
         let resp: Value = response.json().await.context("Failed to parse Gemini response")?;
         if let Some(err) = Self::gemini_error(&resp) {
             anyhow::bail!("Gemini API error: {}", err);

@@ -85,7 +85,7 @@ pub async fn process_repurpose_task(db: &DbPool, cfg: &PipelineConfig, output_di
         "videos": videos,
         "platforms": payload.platforms,
     });
-    sqlx::query("UPDATE tasks SET repurpose_result = ?, status = 'completed', progress = 100, progress_message = 'Repurpose campaign ready!', completed_at = datetime('now'), updated_at = datetime('now') WHERE id = ?")
+    sqlx::query("UPDATE tasks SET repurpose_result = ?, status = 'completed', progress = 100, progress_message = 'Repurpose campaign ready!', completed_at = datetime('now'), updated_at = datetime('now') WHERE id = ? AND cancel_requested = 0")
         .bind(serde_json::to_string(&result)?)
         .bind(task_id)
         .execute(db).await?;
@@ -277,7 +277,7 @@ async fn call_json_model(cfg: &PipelineConfig, prompt: &str) -> Result<Value> {
         let text = body.pointer("/choices/0/message/content").and_then(Value::as_str).unwrap_or("{}");
         return parse_json(text);
     }
-    let response = reqwest::Client::new().post(format!("https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}", cfg.llm_provider, cfg.gemini_api_key))
+    let response = reqwest::Client::new().post(format!("https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent", cfg.llm_provider)).header("x-goog-api-key", &*cfg.gemini_api_key)
         .json(&json!({"contents":[{"role":"user","parts":[{"text":prompt}]}],"generationConfig":{"responseMimeType":"application/json","maxOutputTokens":12000,"temperature":0.55}}))
         .send().await?;
     if !response.status().is_success() { anyhow::bail!("Gemini campaign generation failed: {}", response.status()); }

@@ -56,7 +56,9 @@ async fn upload_video(
         if name == "video" {
             let filename = field.file_name().unwrap_or("upload.mp4").to_string();
             let ext = std::path::Path::new(&filename)
-                .extension().and_then(|e| e.to_str()).unwrap_or("mp4");
+                .extension().and_then(|e| e.to_str())
+                .filter(|e| !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric()))
+                .unwrap_or("mp4");
             let unique_name = format!("{}.{}", uuid::Uuid::new_v4(), ext);
             let path = format!("{}/{}", uploads_dir, unique_name);
 

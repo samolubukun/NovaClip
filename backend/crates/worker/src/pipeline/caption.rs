@@ -167,7 +167,7 @@ pub fn get_caption_style(template: &str, font_family: &str, font_size: i32, font
             position_y_frac: 0.78,
         },
         _ => CaptionStyle { // default
-            font_family: font_family.to_string(),
+            font_family: font_family.chars().filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_')).collect(),
             font_size: font_size.max(44),
             primary_color: hex_to_ass(font_color),
             highlight_color: hex_to_ass("#FFE000"),

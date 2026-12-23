@@ -134,6 +134,9 @@ jobs:
             cp src-tauri/binaries/novaclip-api-universal-apple-darwin src-tauri/binaries/novaclip-api-x86_64-apple-darwin
             ls -lh src-tauri/binaries/
           elif [[ "${{ matrix.platform }}" == "windows-latest" ]]; then
+            # ort-sys copies DirectML.dll into these folders and panics if they are missing.
+            OUT=backend/target/${{ matrix.target }}/release
+            mkdir -p "$OUT/examples" "$OUT/deps" "$OUT/build/examples" "$OUT/build/deps"
             cargo build --release --target ${{ matrix.target }} -p novaclip-api --manifest-path backend/Cargo.toml --features full
             mkdir -p src-tauri/binaries
             cp backend/target/${{ matrix.target }}/release/novaclip-api.exe src-tauri/binaries/novaclip-api-${{ matrix.target }}.exe
@@ -151,33 +154,46 @@ jobs:
       - name: Bundle portable Python + FFmpeg (zero-dep)
         shell: bash
         run: |
-          set -e
+          set -euo pipefail
           mkdir -p src-tauri/resources/python src-tauri/binaries
+          PBS=https://github.com/astral-sh/python-build-standalone/releases/download
+          STATIC=https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1
+          fetch() { curl -fsSL --retry 3 -o "$1" "$2"; }
           if [[ "${{ matrix.platform }}" == "windows-latest" ]]; then
-            echo "Bundling Python embed + ffmpeg for Windows..."
-            curl.exe -L -o /tmp/python-embed.zip https://www.python.org/ftp/python/3.11.9/python-3.11.9-embed-amd64.zip || curl -L -o /tmp/python-embed.zip https://www.python.org/ftp/python/3.11.9/python-3.11.9-embed-amd64.zip
-            mkdir -p /tmp/py && unzip -q /tmp/python-embed.zip -d src-tauri/resources/python || 7z x /tmp/python-embed.zip -o"src-tauri/resources/python" -y
-            curl -L -o src-tauri/resources/python/get-pip.py https://bootstrap.pypa.io/get-pip.py || curl.exe -L -o src-tauri/resources/python/get-pip.py https://bootstrap.pypa.io/get-pip.py
-            # ffmpeg win gpl
-            curl.exe -L -o /tmp/ffmpeg.zip https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip || curl -L -o /tmp/ffmpeg.zip https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip
-            unzip -q /tmp/ffmpeg.zip -d /tmp 2>/dev/null || 7z x /tmp/ffmpeg.zip -o/tmp -y
-            cp /tmp/ffmpeg-master-latest-win64-gpl/bin/ffmpeg.exe src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe 2>/dev/null || cp /tmp/ffmpeg-*/bin/ffmpeg.exe src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe 2>/dev/null || cp $(which ffmpeg 2>/dev/null) src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe 2>/dev/null || echo "ffmpeg win copy fallback"
-            cp src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe src-tauri/binaries/ffmpeg.exe 2>/dev/null || true
+            # The "embeddable" zip cannot create venvs, so use the standalone build.
+            fetch python.tar.gz "$PBS/20240726/cpython-3.11.9%2B20240726-x86_64-pc-windows-msvc-install_only.tar.gz"
+            tar -xzf python.tar.gz -C src-tauri/resources/python --strip-components=1
+            fetch ffmpeg.zip https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip
+            # The runner may not have unzip; the tar that ships with Windows reads zip files.
+            "$SYSTEMROOT/System32/tar.exe" -xf ffmpeg.zip
+            for tool in ffmpeg ffprobe; do
+              cp "ffmpeg-master-latest-win64-gpl/bin/$tool.exe" "src-tauri/binaries/$tool-x86_64-pc-windows-msvc.exe"
+            done
+            CHECK=src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe
           elif [[ "${{ matrix.platform }}" == "ubuntu-22.04" ]]; then
-            echo "Bundling Python + ffmpeg for Linux..."
-            curl -L -o /tmp/python.tar.gz "https://github.com/astral-sh/python-build-standalone/releases/download/20240725/cpython-3.11.9%2B20240725-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz"
-            mkdir -p src-tauri/resources/python && tar -xzf /tmp/python.tar.gz -C src-tauri/resources/python --strip-components=1
-            which ffmpeg && cp $(which ffmpeg) src-tauri/binaries/ffmpeg-x86_64-unknown-linux-gnu && cp src-tauri/binaries/ffmpeg-x86_64-unknown-linux-gnu src-tauri/binaries/ffmpeg || echo "ffmpeg linux copy"
+            fetch python.tar.gz "$PBS/20240725/cpython-3.11.9%2B20240725-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz"
+            tar -xzf python.tar.gz -C src-tauri/resources/python --strip-components=1
+            for tool in ffmpeg ffprobe; do
+              fetch "src-tauri/binaries/$tool-x86_64-unknown-linux-gnu" "$STATIC/$tool-linux-x64"
+              chmod +x "src-tauri/binaries/$tool-x86_64-unknown-linux-gnu"
+            done
+            CHECK=src-tauri/binaries/ffmpeg-x86_64-unknown-linux-gnu
           else
-            echo "Bundling Python + ffmpeg for macOS..."
-            curl -L -o /tmp/python.tar.gz "https://github.com/indygreg/python-build-standalone/releases/download/20240725/cpython-3.11.9+20240725-aarch64-apple-darwin-install_only.tar.gz" || curl -L -o /tmp/python.tar.gz "https://github.com/indygreg/python-build-standalone/releases/download/20240725/cpython-3.11.9+20240725-x86_64-apple-darwin-install_only.tar.gz"
-            mkdir -p src-tauri/resources/python && tar -xzf /tmp/python.tar.gz -C src-tauri/resources/python --strip-components=1 || echo "python mac extract"
-            which ffmpeg || brew install ffmpeg; cp $(which ffmpeg) src-tauri/binaries/ffmpeg-universal-apple-darwin 2>/dev/null || cp $(which ffmpeg) src-tauri/binaries/ffmpeg 2>/dev/null || true
-            cp src-tauri/binaries/ffmpeg-universal-apple-darwin src-tauri/binaries/ffmpeg-aarch64-apple-darwin 2>/dev/null || true
-            cp src-tauri/binaries/ffmpeg-universal-apple-darwin src-tauri/binaries/ffmpeg-x86_64-apple-darwin 2>/dev/null || true
+            fetch python.tar.gz "$PBS/20240726/cpython-3.11.9%2B20240726-aarch64-apple-darwin-install_only.tar.gz"
+            tar -xzf python.tar.gz -C src-tauri/resources/python --strip-components=1
+            for tool in ffmpeg ffprobe; do
+              fetch "src-tauri/binaries/$tool-aarch64-apple-darwin" "$STATIC/$tool-darwin-arm64"
+              fetch "src-tauri/binaries/$tool-x86_64-apple-darwin" "$STATIC/$tool-darwin-x64"
+              lipo -create "src-tauri/binaries/$tool-aarch64-apple-darwin" "src-tauri/binaries/$tool-x86_64-apple-darwin" \
+                -output "src-tauri/binaries/$tool-universal-apple-darwin"
+              chmod +x src-tauri/binaries/$tool-*
+            done
+            CHECK=src-tauri/binaries/ffmpeg-universal-apple-darwin
           fi
-          ls -lh src-tauri/resources/python 2>/dev/null | head -20 || true
-          ls -lh src-tauri/binaries/ffmpeg* 2>/dev/null | head -20 || true
+          # Captions need the libass "subtitles" filter; fail the build if it is missing.
+          "$CHECK" -hide_banner -filters > filters.txt
+          grep -qw subtitles filters.txt
+          ls -lh src-tauri/binaries/
 
       - name: Build frontend (Vite)
         env:
@@ -196,7 +212,8 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           projectPath: src-tauri
-          tagName: v__VERSION__
+          # Only tag builds may touch a GitHub release; branches and PRs just build.
+          tagName: ${{ startsWith(github.ref, 'refs/tags/v') && 'v__VERSION__' || '' }}
           releaseName: "NovaClip v__VERSION__"
           releaseBody: "NovaClip desktop build — Windows (NSIS/MSI) · macOS (DMG) · Linux (AppImage/deb/rpm).\n\nSee install notes in README. Bundled backend sidecar runs on 127.0.0.1:8000."
           releaseDraft: true

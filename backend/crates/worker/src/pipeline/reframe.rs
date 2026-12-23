@@ -1,17 +1,7 @@
 use anyhow::Result;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
 use tracing::info;
-
-/// Find the venv Python interpreter relative to the reframe package dir.
-fn find_venv_python(reframe_dir: &Path) -> PathBuf {
-    let venv_dir = reframe_dir.join("venv");
-    if cfg!(target_os = "windows") {
-        venv_dir.join("Scripts").join("python.exe")
-    } else {
-        venv_dir.join("bin").join("python")
-    }
-}
 
 /// Probe the video's FPS via ffprobe.
 async fn probe_fps(input: &Path) -> Result<f64> {
@@ -75,10 +65,8 @@ pub async fn apply_vertical_reframe(
         opts.speaker_aware
     );
 
-    let reframe_dir = std::env::current_dir()
-        .unwrap_or_else(|_| Path::new(".").to_path_buf())
-        .join("novaclip_reframe");
-    let python_path = find_venv_python(&reframe_dir);
+    let reframe_dir = crate::pipeline::paths::reframe_dir();
+    let python_path = crate::pipeline::paths::python();
 
     // If frame_skip > 1, decimate framerate before reframe then restore after
     if frame_skip > 1 {
