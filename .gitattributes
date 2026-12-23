@@ -1,3 +1,6 @@
 # The landing page is one large HTML file with embedded screenshots.
 # Keep it out of GitHub's language statistics.
 landing/** linguist-documentation
+
+# Do not count HTML files in the language statistics at all.
+*.html linguist-detectable=false
