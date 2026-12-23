@@ -114,7 +114,7 @@ async fn gemini_upload_video(api_key: &str, display_name: &str, mime: &str, byte
     let total = bytes.len();
 
     let init = client
-        .post(format!("https://generativelanguage.googleapis.com/upload/v1beta/files?key={}", api_key))
+        .post("https://generativelanguage.googleapis.com/upload/v1beta/files".to_string()).header("x-goog-api-key", &*api_key)
         .header("X-Goog-Upload-Protocol", "resumable")
         .header("X-Goog-Upload-Command", "start")
         .header("X-Goog-Upload-Header-Content-Length", total.to_string())
@@ -147,7 +147,7 @@ async fn gemini_upload_video(api_key: &str, display_name: &str, mime: &str, byte
 
     for _ in 0..30 {
         let info = client
-            .get(format!("https://generativelanguage.googleapis.com/v1beta/{}?key={}", name, api_key))
+            .get(format!("https://generativelanguage.googleapis.com/v1beta/{}", name)).header("x-goog-api-key", &*api_key)
             .send().await
             .map_err(|e| e.to_string())?;
         let body: Value = info.json().await.unwrap_or_else(|_| json!({}));
@@ -262,11 +262,8 @@ async fn generate_thumbnail(
             }
         });
 
-        let url = format!(
-            "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
-            image_model, gemini_key
-        );
-        let resp = client.post(&url).json(&body)
+        let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent", image_model);
+        let resp = client.post(&url).header("x-goog-api-key", &*gemini_key).json(&body)
             .timeout(Duration::from_secs(90))
             .send().await
             .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({"error": format!("Gemini error: {}", e)}))))?;
@@ -388,11 +385,8 @@ async fn generate_titles(
         "generationConfig": {"temperature": 0.8, "maxOutputTokens": 4096, "responseMimeType": "application/json"}
     });
 
-    let url = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
-        text_model, gemini_key
-    );
-    let resp = client.post(&url).json(&body)
+    let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent", text_model);
+    let resp = client.post(&url).header("x-goog-api-key", &*gemini_key).json(&body)
         .timeout(Duration::from_secs(120))
         .send().await
         .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({"error": format!("Gemini error: {}", e)}))))?;
@@ -454,13 +448,10 @@ async fn refine_titles(
         "generationConfig": {"temperature": 0.7, "maxOutputTokens": 2048, "responseMimeType": "application/json"}
     });
 
-    let url = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
-        text_model, gemini_key
-    );
+    let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent", text_model);
 
     let client = reqwest::Client::new();
-    let resp = client.post(&url).json(&body)
+    let resp = client.post(&url).header("x-goog-api-key", &*gemini_key).json(&body)
         .timeout(Duration::from_secs(30))
         .send().await
         .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({"error": format!("Gemini error: {}", e)}))))?;
@@ -538,11 +529,8 @@ async fn generate_description(
         "generationConfig": {"temperature": 0.6, "maxOutputTokens": 4096, "responseMimeType": "application/json"}
     });
 
-    let url = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
-        text_model, gemini_key
-    );
-    let resp = client.post(&url).json(&body)
+    let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent", text_model);
+    let resp = client.post(&url).header("x-goog-api-key", &*gemini_key).json(&body)
         .timeout(Duration::from_secs(120))
         .send().await
         .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({"error": format!("Gemini error: {}", e)}))))?;

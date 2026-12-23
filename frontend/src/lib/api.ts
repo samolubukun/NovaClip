@@ -1,5 +1,5 @@
-const isTauriRuntime = typeof window !== "undefined" && "__TAURI__" in window;
-const API_BASE = import.meta.env.VITE_API_URL || (isTauriRuntime ? "http://127.0.0.1:8000" : "");
+const isTauriRuntime = typeof window !== "undefined" && ("__TAURI__" in window || "__TAURI_INTERNALS__" in window);
+export const API_BASE = import.meta.env.VITE_API_URL || (isTauriRuntime ? "http://127.0.0.1:8000" : "");
 
 export const api = {
   async createTask(payload: object) {

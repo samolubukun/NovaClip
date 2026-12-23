@@ -1,12 +1,12 @@
 ﻿# Multi-stage Rust build
-FROM rust:1.83-slim AS builder
+FROM rust:1-slim-bookworm AS builder
 
 RUN apt-get update && apt-get install -y \
     pkg-config libssl-dev libpq-dev \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /build
-COPY Cargo.toml ./
+COPY Cargo.toml Cargo.lock* ./
 COPY crates ./crates
 COPY migrations ./migrations
 
@@ -24,14 +24,14 @@ RUN apt-get update && apt-get install -y \
     /app/novaclip_reframe/venv/bin/pip install --no-cache-dir \
         yt-dlp \
         edge-tts gtts \
-        ultralytics>=8.3.0 \
+        "ultralytics>=8.3.0" \
         mediapipe==0.10.14 \
-        numpy>=1.26 \
-        opencv-python>=4.10.0.84 \
-        scenedetect>=0.6.4 \
-        lap>=0.5.12 \
-        torch>=2.2 \
-        torchvision>=0.17
+        "numpy>=1.26" \
+        "opencv-python>=4.10.0.84" \
+        "scenedetect>=0.6.4" \
+        "lap>=0.5.12" \
+        "torch>=2.2" \
+        "torchvision>=0.17"
 WORKDIR /app
 COPY --from=builder /build/target/release/novaclip-api ./
 COPY --from=builder /build/migrations ./migrations
@@ -40,6 +40,8 @@ COPY novaclip_reframe ./novaclip_reframe
 COPY models/vosk-model-small-en-us-0.15 ./models/vosk-model-small-en-us-0.15
 RUN mkdir -p outputs temp/uploads
 ENV PATH="/app/novaclip_reframe/venv/bin:${PATH}"
+# Reachable from the compose network; the published port is limited to this machine.
+ENV HOST=0.0.0.0
 EXPOSE 8000
 CMD ["./novaclip-api"]
 
@@ -52,14 +54,14 @@ RUN apt-get update && apt-get install -y \
     /app/venv/bin/pip install --no-cache-dir \
         yt-dlp \
         edge-tts gtts \
-        ultralytics>=8.3.0 \
+        "ultralytics>=8.3.0" \
         mediapipe==0.10.14 \
-        numpy>=1.26 \
-        opencv-python>=4.10.0.84 \
-        scenedetect>=0.6.4 \
-        lap>=0.5.12 \
-        torch>=2.2 \
-        torchvision>=0.17
+        "numpy>=1.26" \
+        "opencv-python>=4.10.0.84" \
+        "scenedetect>=0.6.4" \
+        "lap>=0.5.12" \
+        "torch>=2.2" \
+        "torchvision>=0.17"
 WORKDIR /app
 COPY --from=builder /build/target/release/novaclip-worker ./
 COPY novaclip_reframe ./novaclip_reframe

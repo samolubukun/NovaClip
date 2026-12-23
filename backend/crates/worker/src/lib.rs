@@ -16,16 +16,35 @@ struct WordRange { start_idx: usize, end_idx: usize, start_time: f64, end_time: 
 /// mpsc channel and processes each in a spawned Tokio task.
 pub async fn run_worker(db: DbPool, mut rx: tokio::sync::mpsc::Receiver<Uuid>) {
     info!("NovaClip Worker started — waiting for in-process jobs...");
+    let env_number = |name: &str, default: u64| {
+        std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok()).filter(|v| *v > 0).unwrap_or(default)
+    };
+    let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(env_number("MAX_CONCURRENT_JOBS", 4) as usize));
+    let limit = std::time::Duration::from_secs(env_number("JOB_TIMEOUT_SECONDS", 10800));
+
     while let Some(task_id) = rx.recv().await {
         let db_clone = db.clone();
+        let slots = slots.clone();
         tokio::spawn(async move {
+            let Ok(_slot) = slots.acquire_owned().await else { return };
             info!("Processing task: {}", task_id);
-            if let Err(e) = process_task(db_clone.clone(), task_id).await {
-                error!("Pipeline failed for task {}: {}", task_id, e);
+            // Run in its own task so that a panic is reported instead of leaving the job "processing".
+            let mut job = tokio::spawn(process_task(db_clone.clone(), task_id));
+            let failure = match tokio::time::timeout(limit, &mut job).await {
+                Ok(Ok(Ok(()))) => None,
+                Ok(Ok(Err(e))) => Some(e.to_string()),
+                Ok(Err(e)) => Some(format!("Pipeline crashed: {}", e)),
+                Err(_) => {
+                    job.abort();
+                    Some(format!("Task exceeded the {} second limit", limit.as_secs()))
+                }
+            };
+            if let Some(message) = failure {
+                error!("Pipeline failed for task {}: {}", task_id, message);
                 sqlx::query(
-                    "UPDATE tasks SET status = 'error', error_message = ?, updated_at = datetime('now') WHERE id = ?"
+                    "UPDATE tasks SET status = 'error', error_message = ?, updated_at = datetime('now') WHERE id = ? AND cancel_requested = 0"
                 )
-                .bind(e.to_string())
+                .bind(message)
                 .bind(task_id.to_string())
                 .execute(&db_clone)
                 .await
@@ -38,7 +57,7 @@ pub async fn run_worker(db: DbPool, mut rx: tokio::sync::mpsc::Receiver<Uuid>) {
 /// Write progress directly to the tasks table. Replaces Redis pub/sub.
 pub async fn emit_progress(db: &DbPool, task_id: &str, percent: i32, message: &str, status: &str) {
     sqlx::query(
-        "UPDATE tasks SET progress = ?, progress_message = ?, status = ?, updated_at = datetime('now') WHERE id = ?"
+        "UPDATE tasks SET progress = ?, progress_message = ?, status = ?, updated_at = datetime('now') WHERE id = ? AND cancel_requested = 0"
     )
     .bind(percent)
     .bind(message)
@@ -181,6 +200,12 @@ async fn process_task(db: DbPool, task_id: Uuid) -> anyhow::Result<()> {
         return pipeline::repurpose::process_repurpose_task(&db, &cfg, &output_dir, &task_id_str).await;
     }
 
+    // A resumed task renders from scratch, so drop clips left over from the last run.
+    sqlx::query("DELETE FROM generated_clips WHERE task_id = ?")
+        .bind(&task_id_str)
+        .execute(&db)
+        .await?;
+
     if cfg.source_type == "studio" {
         process_studio_task(&db, &cfg, &output_dir, &task_id_str).await?;
         publish_studio_video_if_requested(&db, &cfg, &output_dir, &task_id_str).await;
@@ -189,7 +214,7 @@ async fn process_task(db: DbPool, task_id: Uuid) -> anyhow::Result<()> {
     }
 
     sqlx::query(
-        "UPDATE tasks SET status = 'completed', progress = 100, progress_message = 'All clips ready!', completed_at = datetime('now'), updated_at = datetime('now') WHERE id = ?"
+        "UPDATE tasks SET status = 'completed', progress = 100, progress_message = 'All clips ready!', completed_at = datetime('now'), updated_at = datetime('now') WHERE id = ? AND cancel_requested = 0"
     )
     .bind(&task_id_str)
     .execute(&db)
@@ -215,10 +240,15 @@ async fn publish_studio_video_if_requested(
     if shorts.get("publish").and_then(|v| v.as_bool()).unwrap_or(false) != true {
         return;
     }
+    if check_cancelled(db, task_id_str).await {
+        return;
+    }
     let Some(api_key) = payload
         .pointer("/api_keys/uploadpost_key")
         .and_then(|v| v.as_str())
+        .map(str::to_string)
         .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("UPLOADPOST_API_KEY").ok().filter(|s| !s.trim().is_empty()))
     else {
         warn!("[Publish] AI Shorts auto-publish requested but no Upload-Post API key was provided");
         return;
@@ -244,7 +274,7 @@ async fn publish_studio_video_if_requested(
 
     let username = match profile {
         Some(p) => p,
-        None => match pipeline::uploadpost::resolve_profile(api_key).await {
+        None => match pipeline::uploadpost::resolve_profile(&api_key).await {
             Ok(u) => u,
             Err(e) => {
                 warn!("[Publish] Failed to resolve Upload-Post profile: {}", e);
@@ -255,7 +285,7 @@ async fn publish_studio_video_if_requested(
 
     emit_progress(db, task_id_str, 96, "Publishing to YouTube (Upload-Post)...", "processing").await;
     info!("[Publish] Uploading {} to YouTube via Upload-Post as '{}'", video_path.display(), username);
-    match pipeline::uploadpost::publish_video(api_key, &username, &video_path, &title, &description, &["youtube".to_string()]).await {
+    match pipeline::uploadpost::publish_video(&api_key, &username, &video_path, &title, &description, &["youtube".to_string()]).await {
         Ok(body) => {
             emit_progress(db, task_id_str, 99, "Published to YouTube!", "processing").await;
             info!("[Publish] YouTube publish submitted successfully: {}", body);
@@ -489,6 +519,20 @@ async fn process_standard_task(
         }
         let caption_words: Vec<&crate::pipeline::transcribe::DeepgramWord> = caption_owned.iter().collect();
 
+        let words_json = {
+            let relative: Vec<crate::pipeline::transcribe::DeepgramWord> = caption_owned
+                .iter()
+                .map(|w| {
+                    let mut w = w.clone();
+                    w.start = (w.start - start_secs).max(0.0);
+                    w.end = (w.end - start_secs).max(0.0);
+                    w
+                })
+                .collect();
+            serde_json::to_string(&relative).unwrap_or_default()
+        };
+        let mut clean_path: Option<PathBuf> = None;
+
         let final_path = if cfg.add_subtitles {
             match burn_captions(
                 &clip_for_captions,
@@ -504,7 +548,7 @@ async fn process_standard_task(
             .await
             {
                 Ok(p) => {
-                    tokio::fs::remove_file(&clip_for_captions).await.ok();
+                    clean_path = Some(clip_for_captions.clone());
                     p
                 }
                 Err(e) => {
@@ -545,8 +589,8 @@ async fn process_standard_task(
             r#"INSERT INTO generated_clips
                 (id, task_id, clip_order, filename, file_path, start_time, end_time, duration,
                  transcript_text, relevance_score, virality_score, hook_score, engagement_score,
-                 value_score, shareability_score, hook_type, hook_title, reasoning)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"#,
+                 value_score, shareability_score, hook_type, hook_title, reasoning, clean_path, words_json)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"#,
         )
         .bind(&clip_id)
         .bind(task_id_str)
@@ -566,6 +610,8 @@ async fn process_standard_task(
         .bind(&seg.virality.hook_type)
         .bind(seg.hook_title.as_deref())
         .bind(&seg.reasoning)
+        .bind(clean_path.as_ref().and_then(|p| p.to_str()))
+        .bind(&words_json)
         .execute(db)
         .await?;
     }
@@ -842,6 +888,9 @@ async fn process_studio_task(
             full_audio_path.clone()
         };
         // Re-run the common assembly/render path with the AI media
+        if check_cancelled(db, task_id_str).await {
+            return Ok(());
+        }
         return finish_studio_render(
             db, cfg, output_dir, task_id_str,
             items.as_slice(),
@@ -1002,6 +1051,9 @@ async fn process_studio_task(
             full_audio_path.clone()
         };
 
+        if check_cancelled(db, task_id_str).await {
+            return Ok(());
+        }
         return finish_studio_render(
             db, cfg, output_dir, task_id_str,
             items.as_slice(),
@@ -1799,4 +1851,29 @@ fn get_sentence_emoji(text: &str) -> Option<&'static str> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::emit_progress;
+
+    #[tokio::test]
+    async fn progress_updates_do_not_undo_a_cancel() {
+        let db = novaclip_db::pool::create_pool("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("../../migrations").run(&db).await.unwrap();
+        sqlx::query(
+            "INSERT INTO tasks (id, source_url, source_type, status, cancel_requested) VALUES ('t', 'u', 'video_url', 'cancelled', 1)",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+
+        emit_progress(&db, "t", 50, "still working", "processing").await;
+
+        let status: String = sqlx::query_scalar("SELECT status FROM tasks WHERE id = 't'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(status, "cancelled");
+    }
 }

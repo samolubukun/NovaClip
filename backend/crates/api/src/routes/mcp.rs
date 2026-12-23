@@ -1,6 +1,7 @@
 use axum::{
     extract::State,
-    http::StatusCode,
+    http::{header, HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
     routing::post,
     Json, Router,
 };
@@ -10,6 +11,7 @@ use std::time::Duration;
 use uuid::Uuid;
 use crate::routes::youtube_studio::parse_json_block;
 use crate::state::AppState;
+use novaclip_worker::pipeline::edit;
 
 pub fn mcp_router() -> Router<AppState> {
     Router::new()
@@ -18,7 +20,6 @@ pub fn mcp_router() -> Router<AppState> {
 
 /// MCP (Model Context Protocol) JSON-RPC endpoint.
 /// Enables Claude, ChatGPT, Cursor, and other MCP clients to control the NovaClip pipeline.
-/// Tools: process_video, get_job_status, list_clips, get_quota, add_subtitles, publish_clip
 #[derive(Deserialize)]
 struct McpRequest {
     #[allow(dead_code)]
@@ -28,15 +29,47 @@ struct McpRequest {
     id: Option<Value>,
 }
 
+/// Reject browser requests from unknown origins (guards against DNS rebinding).
+fn origin_allowed(state: &AppState, headers: &HeaderMap) -> bool {
+    match headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        None => true,
+        Some(origin) => state.config.cors_origins.iter().any(|o| o == origin),
+    }
+}
+
 async fn mcp_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<McpRequest>,
+) -> Response {
+    if !origin_allowed(&state, &headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    // Notifications carry no id and get no body.
+    if req.id.is_none() && req.method.starts_with("notifications/") {
+        return StatusCode::ACCEPTED.into_response();
+    }
+    let id = req.id.clone().unwrap_or(Value::Null);
+    match dispatch(state, req).await {
+        Ok(body) => body.into_response(),
+        Err((_, Json(e))) => {
+            Json(mcp_tool_error(id, e["error"].as_str().unwrap_or("Internal error"))).into_response()
+        }
+    }
+}
+
+async fn dispatch(
+    state: AppState,
+    req: McpRequest,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let id = req.id.unwrap_or(Value::Null);
 
     match req.method.as_str() {
         "initialize" => Ok(Json(mcp_response(id, json!({
-            "protocolVersion": "2024-11-05",
+            "protocolVersion": req.params.as_ref()
+                .and_then(|p| p["protocolVersion"].as_str())
+                .filter(|v| matches!(*v, "2024-11-05" | "2025-03-26" | "2025-06-18"))
+                .unwrap_or("2025-03-26"),
             "capabilities": {
                 "tools": {}
             },
@@ -46,7 +79,7 @@ async fn mcp_handler(
             }
         })))),
 
-        "notifications/initialized" => Ok(Json(json!({}))),
+        "ping" => Ok(Json(mcp_response(id, json!({})))),
 
         "tools/list" => Ok(Json(mcp_response(id, json!({
             "tools": [
@@ -59,7 +92,9 @@ async fn mcp_handler(
                             "url": {"type": "string", "description": "YouTube URL or uploaded video path"},
                             "num_clips": {"type": "integer", "description": "Number of clips to extract (1-30)", "default": 5},
                             "aspect_ratio": {"type": "string", "enum": ["9:16", "1:1", "16:9", "original"], "default": "9:16"},
-                            "add_subtitles": {"type": "boolean", "default": true}
+                            "add_subtitles": {"type": "boolean", "default": true},
+                            "gemini_api_key": {"type": "string", "description": "Falls back to GEMINI_API_KEY"},
+                            "deepgram_api_key": {"type": "string", "description": "Falls back to DEEPGRAM_API_KEY"}
                         },
                         "required": ["url"]
                     }
@@ -77,7 +112,7 @@ async fn mcp_handler(
                 },
                 {
                     "name": "list_clips",
-                    "description": "List all generated clips for a completed task with their URLs.",
+                    "description": "List all generated clips for a task with their download URLs.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -96,7 +131,7 @@ async fn mcp_handler(
                 },
                 {
                     "name": "add_subtitles",
-                    "description": "Burn styled captions onto an existing clip. Re-encodes the clip with new subtitle styling (style, position, font, color).",
+                    "description": "Restyle a clip's captions (style, position, font, color). Replaces the existing captions.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -127,8 +162,7 @@ async fn mcp_handler(
                             "profile": {"type": "string", "description": "Upload-Post profile username (auto-resolved if omitted)"},
                             "platforms": {"type": "array", "items": {"type": "string", "enum": ["tiktok", "instagram", "youtube"]}, "description": "Target platforms", "default": ["youtube"]},
                             "title": {"type": "string", "description": "Video title (defaults to the clip hook title)"},
-                            "description": {"type": "string", "description": "Video description (defaults to the clip transcript)"},
-                            "scheduled_date": {"type": "string", "description": "Optional ISO-8601 publish date (not yet applied)"}
+                            "description": {"type": "string", "description": "Video description (defaults to the clip transcript)"}
                         },
                         "required": ["job_id"]
                     }
@@ -159,7 +193,7 @@ async fn mcp_handler(
                 },
                 {
                     "name": "run_ai_edit",
-                    "description": "Run an agentic NovaEdit instruction against a task's clips (trim, reframe, change captions, translate captions, boost originality, add meme, merge, delete).",
+                    "description": "Run an agentic NovaEdit instruction against a task's clips (trim, reframe, change captions, translate captions, boost originality, merge, delete).",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -299,8 +333,9 @@ async fn mcp_handler(
                     sqlx::query(
                         r#"INSERT INTO tasks (id, source_url, source_type, aspect_ratio, num_clips,
                            font_family, font_size, font_color, caption_template, add_subtitles,
-                           processing_mode, stt_provider, auto_vertical_reframe, reframe_preset)
-                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)"#
+                           processing_mode, stt_provider, auto_vertical_reframe, reframe_preset,
+                           gemini_api_key, deepgram_api_key)
+                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"#
                     )
                     .bind(task_id.to_string())
                     .bind(url)
@@ -316,6 +351,8 @@ async fn mcp_handler(
                     .bind("deepgram")
                     .bind(0)
                     .bind("talking_head")
+                    .bind(args["gemini_api_key"].as_str())
+                    .bind(args["deepgram_api_key"].as_str())
                     .execute(&state.db)
                     .await
                     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
@@ -364,7 +401,7 @@ async fn mcp_handler(
                     .bind(job_id)
                     .fetch_all(&state.db)
                     .await
-                    .unwrap_or_default();
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
 
                     let clip_list: Vec<Value> = clips.iter().map(|c| json!({
                         "id": c.id,
@@ -375,6 +412,7 @@ async fn mcp_handler(
                         "hook_score": c.hook_score,
                         "virality_score": c.virality_score,
                         "file_path": c.file_path,
+                        "url": format!("{}/tasks/{}/clips/{}/file", public_url(), c.task_id, c.id),
                     })).collect();
 
                     Ok(Json(mcp_tool_result(id, json!({
@@ -399,110 +437,40 @@ async fn mcp_handler(
                     if job_id.is_empty() {
                         return Ok(Json(mcp_tool_error(id, "job_id is required")));
                     }
-
-                    let clips = sqlx::query_as::<_, novaclip_db::GeneratedClip>(
-                        "SELECT * FROM generated_clips WHERE task_id = ? ORDER BY clip_order ASC"
-                    )
-                    .bind(job_id)
-                    .fetch_all(&state.db)
-                    .await
-                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
-
-                    let clip = match args["clip_id"].as_str().filter(|s| !s.is_empty()) {
-                        Some(cid) => clips.iter().find(|c| c.id == cid),
-                        None => clips.get(args["clip_index"].as_i64().unwrap_or(0) as usize),
+                    let clip = match find_clip_for_args(&state, job_id, args).await {
+                        Ok(c) => c,
+                        Err(e) => return Ok(Json(mcp_tool_error(id, &e))),
                     };
-                    let Some(clip) = clip else {
-                        return Ok(Json(mcp_tool_error(id, "Clip not found for this job")));
+                    let task = match edit::get_task(&state.db, job_id).await {
+                        Ok(t) => t,
+                        Err(e) => return Ok(Json(mcp_tool_error(id, &e.to_string()))),
                     };
 
-                    let src = std::path::PathBuf::from(&clip.file_path);
-                    if !src.exists() {
-                        return Ok(Json(mcp_tool_error(id, &format!("Clip file not found on disk: {}", clip.file_path))));
-                    }
-
-                    let transcript = clip.transcript_text.clone().unwrap_or_default();
-                    if transcript.trim().is_empty() {
-                        return Ok(Json(mcp_tool_error(id, "Clip has no transcript — cannot build subtitles")));
-                    }
-
-                    let font_size = args["font_size"].as_i64().unwrap_or(48) as i32;
-                    let font_family = args["font_family"].as_str().unwrap_or("THEBOLDFONT").to_string();
-                    let font_color = args["font_color"].as_str().unwrap_or("#FFFFFF");
-                    let highlight_color = args["highlight_color"].as_str().unwrap_or("#FFFF00");
-                    let uppercase = args["uppercase"].as_bool().unwrap_or(false);
-                    let style = args["style"].as_str().unwrap_or("classic").to_string();
-                    let position = args["position"].as_str().unwrap_or("bottom").to_string();
-
-                    let primary_ass = if style == "karaoke" { hex_to_ass(highlight_color) } else { hex_to_ass(font_color) };
-
-                    let duration = if clip.duration > 0.0 {
-                        clip.duration
-                    } else {
-                        probe_video_duration(&clip.file_path).await.unwrap_or(15.0)
+                    let style = args["style"].as_str().unwrap_or("classic");
+                    let position = args["position"].as_str().unwrap_or("bottom");
+                    let options = edit::CaptionOptions {
+                        template: Some("default".to_string()),
+                        font_family: Some(args["font_family"].as_str().unwrap_or("THEBOLDFONT").to_string()),
+                        font_size: Some(args["font_size"].as_i64().unwrap_or(48).clamp(12, 120) as i32),
+                        font_color: Some(args["font_color"].as_str().unwrap_or("#FFFFFF").to_string()),
+                        highlight_color: Some(args["highlight_color"].as_str().unwrap_or("#FFFF00").to_string()),
+                        position_y_frac: Some(match position {
+                            "top" => 0.15,
+                            "middle" => 0.5,
+                            _ => 0.80,
+                        }),
+                        uppercase: Some(args["uppercase"].as_bool().unwrap_or(false)),
+                        word_pop: Some(style == "karaoke"),
+                        ..Default::default()
                     };
-                    let (width, height) = probe_video_size(&clip.file_path).await.unwrap_or((1080, 1920));
-
-                    let caption_text = if uppercase { transcript.to_uppercase() } else { transcript };
-                    let words_per_line = if style == "karaoke" { 3 } else { 5 };
-                    let srt = build_srt(&caption_text, duration, words_per_line);
-                    let caption_count = srt.lines().filter(|l| l.contains("-->")).count();
-
-                    let parent = src.parent().unwrap_or(std::path::Path::new("."));
-                    let srt_path = parent.join(format!("subtitles_{}.srt", uuid::Uuid::new_v4()));
-                    let out_path = parent.join(format!("captioned_{}.mp4", uuid::Uuid::new_v4()));
-                    tokio::fs::write(&srt_path, &srt).await.ok();
-
-                    let (align, margin_v) = match position.as_str() {
-                        "top" => (8, 80),
-                        "middle" => (5, 0),
-                        _ => (2, 80),
-                    };
-                    let force_style = format!(
-                        "Fontname='{}',Fontsize={},PrimaryColour={},OutlineColour=&H000000&,BorderStyle=1,Outline=3,Shadow=1,Bold=1,Alignment={},MarginV={}",
-                        font_family.replace("'", "\\'"), font_size, primary_ass, align, margin_v
-                    );
-                    let srt_escaped = srt_path.to_str().unwrap()
-                        .replace('\\', "/")
-                        .replace(':', "\\:");
-
-                    let status = tokio::process::Command::new("ffmpeg")
-                        .args([
-                            "-y", "-i", &clip.file_path,
-                            "-vf", &format!("subtitles=filename='{}':force_style='{}'", srt_escaped, force_style),
-                            "-c:v", "libx264", "-preset", "fast", "-crf", "18",
-                            "-pix_fmt", "yuv420p", "-c:a", "copy",
-                            "-movflags", "+faststart",
-                            out_path.to_str().unwrap(),
-                        ])
-                        .status().await;
-
-                    tokio::fs::remove_file(&srt_path).await.ok();
-
-                    match status {
-                        Ok(s) if s.success() => {
-                            let new_path = out_path.to_string_lossy().to_string();
-                            sqlx::query("UPDATE generated_clips SET file_path = ? WHERE id = ?")
-                                .bind(&new_path)
-                                .bind(&clip.id)
-                                .execute(&state.db)
-                                .await
-                                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
-                            Ok(Json(mcp_tool_result(id, json!({
-                                "clip_id": clip.id,
-                                "file_path": new_path,
-                                "captions": caption_count,
-                                "style": style,
-                                "position": position,
-                                "width": width,
-                                "height": height,
-                            }))))
-                        },
-                        Ok(_) => {
-                            tokio::fs::remove_file(&out_path).await.ok();
-                            Ok(Json(mcp_tool_error(id, "FFmpeg subtitle burn failed")))
-                        },
-                        Err(e) => Ok(Json(mcp_tool_error(id, &format!("FFmpeg failed: {}", e)))),
+                    match edit::recaption(&state.db, &task, &clip, options).await {
+                        Ok(path) => Ok(Json(mcp_tool_result(id, json!({
+                            "clip_id": clip.id,
+                            "file_path": path.to_string_lossy(),
+                            "style": style,
+                            "position": position,
+                        })))),
+                        Err(e) => Ok(Json(mcp_tool_error(id, &e.to_string()))),
                     }
                 },
 
@@ -596,15 +564,10 @@ async fn mcp_handler(
                     let publish = args["publish"].as_bool().unwrap_or(false);
                     let uploadpost_profile = args["uploadpost_profile"].as_str().unwrap_or("").to_string();
 
-                    let gemini_key = args["gemini_api_key"].as_str().map(String::from).filter(|k| !k.is_empty())
-                        .or_else(|| std::env::var("GEMINI_API_KEY").ok().filter(|k| !k.is_empty()))
-                        .unwrap_or_default();
-                    let wavespeed_key = args["wavespeed_api_key"].as_str().map(String::from).filter(|k| !k.is_empty())
-                        .or_else(|| std::env::var("WAVESPEED_API_KEY").ok().filter(|k| !k.is_empty()))
-                        .unwrap_or_default();
-                    let uploadpost_key = args["uploadpost_api_key"].as_str().map(String::from).filter(|k| !k.is_empty())
-                        .or_else(|| std::env::var("UPLOADPOST_API_KEY").ok().filter(|k| !k.is_empty()))
-                        .unwrap_or_default();
+                    // Only keys the caller passed are stored; the worker reads the environment itself.
+                    let gemini_key = args["gemini_api_key"].as_str().unwrap_or("").to_string();
+                    let wavespeed_key = args["wavespeed_api_key"].as_str().unwrap_or("").to_string();
+                    let uploadpost_key = args["uploadpost_api_key"].as_str().unwrap_or("").to_string();
                     let llm_provider = args["llm_provider"].as_str().filter(|m| !m.is_empty())
                         .unwrap_or("gemini-3.1-flash-lite").to_string();
 
@@ -751,13 +714,16 @@ async fn mcp_handler(
                     if job_id.is_empty() {
                         return Ok(Json(mcp_tool_error(id, "job_id is required")));
                     }
-                    sqlx::query(
-                        "UPDATE tasks SET cancel_requested = 1, status = 'cancelled', progress_message = 'Cancelled via MCP', updated_at = datetime('now') WHERE id = ?"
+                    let done = sqlx::query(
+                        "UPDATE tasks SET cancel_requested = 1, status = 'cancelled', progress_message = 'Cancelled via MCP', updated_at = datetime('now') WHERE id = ? AND status IN ('queued', 'processing', 'awaiting_approval')"
                     )
                     .bind(job_id)
                     .execute(&state.db)
                     .await
-                    .ok();
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
+                    if done.rows_affected() == 0 {
+                        return Ok(Json(mcp_tool_error(id, "No queued or running task with that id")));
+                    }
                     Ok(Json(mcp_tool_result(id, json!({
                         "job_id": job_id,
                         "status": "cancelled"
@@ -774,8 +740,11 @@ async fn mcp_handler(
                         .fetch_optional(&state.db)
                         .await
                         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
-                    if task.is_none() {
+                    let Some(task) = task else {
                         return Ok(Json(mcp_tool_error(id, &format!("Task {} not found", job_id))));
+                    };
+                    if task.status == "queued" || task.status == "processing" {
+                        return Ok(Json(mcp_tool_error(id, "Task is already running")));
                     }
                     sqlx::query(
                         "UPDATE tasks SET status = 'queued', cancel_requested = 0, progress = 0, progress_message = 'Re-queued via MCP', updated_at = datetime('now') WHERE id = ?"
@@ -802,51 +771,15 @@ async fn mcp_handler(
                         Ok(c) => c,
                         Err(e) => return Ok(Json(mcp_tool_error(id, &e))),
                     };
-                    let src = std::path::PathBuf::from(&clip.file_path);
-                    if !src.exists() {
-                        return Ok(Json(mcp_tool_error(id, &format!("Clip file not found on disk: {}", clip.file_path))));
-                    }
-
-                    let start_offset = args["start_offset"].as_f64().unwrap_or(0.0).max(0.0);
-                    let end_offset = args["end_offset"].as_f64().unwrap_or(0.0).max(0.0);
-                    let duration = clip.duration - start_offset - end_offset;
-                    if duration <= 0.0 {
-                        return Ok(Json(mcp_tool_error(id, "Trim would produce empty clip")));
-                    }
-
-                    let parent = src.parent().unwrap_or(std::path::Path::new("."));
-                    let output_name = format!("trim_{}.mp4", Uuid::new_v4().to_string().replace("-", ""));
-                    let output_path = parent.join(&output_name);
-
-                    let status = tokio::process::Command::new("ffmpeg")
-                        .args([
-                            "-y", "-ss", &start_offset.to_string(), "-i", &clip.file_path,
-                            "-t", &duration.to_string(), "-c:v", "libx264", "-crf", "18",
-                            "-preset", "fast", "-c:a", "aac",
-                            output_path.to_str().unwrap(),
-                        ])
-                        .status().await;
-
-                    match status {
-                        Ok(s) if s.success() => {
-                            sqlx::query(
-                                "UPDATE generated_clips SET file_path = ?, filename = ?, duration = ?, updated_at = datetime('now') WHERE id = ?"
-                            )
-                            .bind(output_path.to_str().unwrap())
-                            .bind(&output_name)
-                            .bind(duration)
-                            .bind(&clip.id)
-                            .execute(&state.db)
-                            .await
-                            .ok();
-                            Ok(Json(mcp_tool_result(id, json!({
-                                "clip_id": clip.id,
-                                "duration": duration,
-                                "file_path": output_path.to_string_lossy(),
-                            }))))
-                        },
-                        Ok(_) => Ok(Json(mcp_tool_error(id, "FFmpeg trim failed"))),
-                        Err(e) => Ok(Json(mcp_tool_error(id, &format!("FFmpeg failed: {}", e)))),
+                    let start_offset = args["start_offset"].as_f64().unwrap_or(0.0);
+                    let end_offset = args["end_offset"].as_f64().unwrap_or(0.0);
+                    match edit::trim(&state.db, &clip, start_offset, end_offset).await {
+                        Ok((duration, path)) => Ok(Json(mcp_tool_result(id, json!({
+                            "clip_id": clip.id,
+                            "duration": duration,
+                            "file_path": path.to_string_lossy(),
+                        })))),
+                        Err(e) => Ok(Json(mcp_tool_error(id, &e.to_string()))),
                     }
                 },
 
@@ -1046,11 +979,8 @@ async fn mcp_handler(
                                 "imageConfig": {"aspectRatio": "16:9", "imageSize": "2K"}
                             }
                         });
-                        let url = format!(
-                            "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
-                            image_model, api_key
-                        );
-                        let resp = client.post(&url).json(&body)
+                        let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent", image_model);
+                        let resp = client.post(&url).header("x-goog-api-key", &*api_key).json(&body)
                             .timeout(Duration::from_secs(90))
                             .send().await
                             .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({"error": format!("Gemini error: {}", e)}))))?;
@@ -1087,11 +1017,15 @@ async fn mcp_handler(
                         }));
                     }
 
-                    Ok(Json(mcp_tool_result(id, json!({
-                        "thumbnails": thumbnails,
-                        "count": thumbnails.len(),
-                        "image_url": thumbnails.first().and_then(|t| t.get("image_url")).cloned().unwrap_or(Value::Null),
-                    }))))
+                    let mut content = vec![json!({
+                        "type": "text",
+                        "text": format!("{} thumbnail(s) generated", thumbnails.len())
+                    })];
+                    for t in &thumbnails {
+                        let data = t["image_url"].as_str().and_then(|u| u.split_once(',')).map(|(_, d)| d);
+                        content.push(json!({"type": "image", "data": data, "mimeType": t["mime_type"]}));
+                    }
+                    Ok(Json(mcp_response(id, json!({ "content": content }))))
                 },
 
                 _ => Ok(Json(mcp_tool_error(id, &format!("Unknown tool: {}", tool_name)))),
@@ -1144,81 +1078,13 @@ fn mcp_tool_error(id: Value, message: &str) -> Value {
     })
 }
 
-/// Convert hex #RRGGBB to ASS &H00BBGGRR& format
-fn hex_to_ass(hex: &str) -> String {
-    let h = hex.trim_start_matches('#');
-    if h.len() != 6 { return "&H00FFFFFF&".to_string(); }
-    format!("&H00{}{}{}&", &h[4..6], &h[2..4], &h[0..2])
-}
-
-fn srt_timestamp(secs: f64) -> String {
-    let secs = secs.max(0.0);
-    let h = (secs / 3600.0) as u32;
-    let m = ((secs % 3600.0) / 60.0) as u32;
-    let s = (secs % 60.0) as u32;
-    let ms = (secs.fract() * 1000.0) as u32;
-    format!("{:02}:{:02}:{:02},{:03}", h, m, s, ms)
-}
-
-/// Split a transcript into caption lines timed evenly across the clip duration.
-fn build_srt(transcript: &str, duration: f64, words_per_line: usize) -> String {
-    let words: Vec<&str> = transcript.split_whitespace().collect();
-    if words.is_empty() { return String::new(); }
-
-    let lines: Vec<String> = words.chunks(words_per_line.max(1))
-        .map(|chunk| chunk.join(" "))
-        .collect();
-
-    let n = lines.len() as f64;
-    let start = (0.4_f64).min(duration * 0.1);
-    let end = (duration - 0.4).max(start + 0.1);
-    let span = (end - start) / n;
-
-    let mut srt = String::new();
-    for (i, line) in lines.iter().enumerate() {
-        let t0 = start + (i as f64) * span;
-        let t1 = if i == lines.len() - 1 { end } else { t0 + span };
-        srt.push_str(&format!(
-            "{}\n{} --> {}\n{}\n\n",
-            i + 1,
-            srt_timestamp(t0),
-            srt_timestamp(t1),
-            line
-        ));
-    }
-    srt
-}
-
-async fn probe_video_duration(path: &str) -> Option<f64> {
-    let out = tokio::process::Command::new("ffprobe")
-        .args([
-            "-v", "error",
-            "-show_entries", "format=duration",
-            "-of", "default=noprint_wrappers=1:nokey=1",
-            path,
-        ])
-        .output().await.ok()?;
-    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
-}
-
-async fn probe_video_size(path: &str) -> Option<(u32, u32)> {
-    let out = tokio::process::Command::new("ffprobe")
-        .args([
-            "-v", "error",
-            "-select_streams", "v:0",
-            "-show_entries", "stream=width,height",
-            "-of", "csv=p=0:s=x",
-            path,
-        ])
-        .output().await.ok()?;
-    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if let Some((w, h)) = stdout.split_once('x') {
-        let w: u32 = w.trim().parse().ok()?;
-        let h: u32 = h.trim().parse().ok()?;
-        Some((w, h))
-    } else {
-        None
-    }
+/// Base address clients can use to download clips.
+fn public_url() -> String {
+    std::env::var("PUBLIC_URL")
+        .ok()
+        .filter(|u| !u.is_empty())
+        .map(|u| u.trim_end_matches('/').to_string())
+        .unwrap_or_else(|| format!("http://localhost:{}", std::env::var("PORT").unwrap_or_else(|_| "8000".into())))
 }
 
 /// Resolve a clip for a job by `clip_id` (preferred) or 0-based `clip_index`.
@@ -1279,12 +1145,9 @@ async fn gemini_text(
             "temperature": temperature
         }
     });
-    let url = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
-        model, api_key
-    );
+    let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent", model);
     let resp = reqwest::Client::new()
-        .post(&url)
+        .post(&url).header("x-goog-api-key", &*api_key)
         .json(&body)
         .timeout(Duration::from_secs(120))
         .send()

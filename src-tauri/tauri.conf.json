@@ -83,7 +83,8 @@
     ],
     "externalBin": [
       "binaries/novaclip-api",
-      "binaries/ffmpeg"
+      "binaries/ffmpeg",
+      "binaries/ffprobe"
     ]
   },
   "plugins": {

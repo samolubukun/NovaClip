@@ -4,6 +4,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::state::AppState;
+use novaclip_worker::pipeline::edit::{self, CaptionOptions, Translation};
 
 pub fn ai_edit_router() -> Router<AppState> {
     Router::new().route("/tasks/{id}/ai-edit", post(ai_edit_handler))
@@ -22,11 +23,9 @@ Available actions:
    - Translates captions to the specified language.
 5. {"action": "boost_originality", "clip_id": "<uuid>", "intensity": "light"|"balanced"|"strong"}
    - Applies visual transformations for originality (brightness/contrast/saturation).
-6. {"action": "add_meme", "clip_id": "<uuid>", "mood": "<keyword>"}
-   - Overlays a reaction emoji matching the mood. Mood options: shocked, funny, sad, angry, love, mindblown, fire, micdrop, clown, flex, sus, cringe, cool, pray, nerd, scared, boring.
-7. {"action": "merge", "clip_ids": ["<uuid>", "<uuid>", ...]}
+6. {"action": "merge", "clip_ids": ["<uuid>", "<uuid>", ...]}
    - Merges multiple clips into one.
-8. {"action": "delete", "clip_id": "<uuid>"}
+7. {"action": "delete", "clip_id": "<uuid>"}
    - Deletes the clip.
 
 You may also output an array of actions if multiple edits are needed.
@@ -104,14 +103,11 @@ pub async fn execute_ai_edit(
         }
     });
 
-    let url = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
-        gemini_model, gemini_key
-    );
+    let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent", gemini_model);
 
     let client = reqwest::Client::new();
     let response = client
-        .post(&url)
+        .post(&url).header("x-goog-api-key", &*gemini_key)
         .json(&body)
         .timeout(std::time::Duration::from_secs(30))
         .send()
@@ -155,61 +151,27 @@ pub async fn execute_ai_edit(
         _ => vec![],
     };
 
+    let task = edit::get_task(&state.db, &task_id.to_string())
+        .await
+        .map_err(|e| (StatusCode::NOT_FOUND, Json(json!({"error": e.to_string()}))))?;
+
     let mut results = Vec::new();
     for action in &actions {
         let action_type = action["action"].as_str().unwrap_or("unknown");
-        match action_type {
-            "trim" => {
-                let clip_id = action["clip_id"].as_str().unwrap_or("");
-                // Delegate to existing trim logic via DB update
-                let _ = trim_clip_simple(state, task_id, clip_id,
-                    action["start_offset"].as_f64().unwrap_or(0.0),
-                    action["end_offset"].as_f64().unwrap_or(0.0)).await;
-                results.push(json!({"action": "trim", "clip_id": clip_id, "status": "applied"}));
-            }
-            "delete" => {
-                let clip_id = action["clip_id"].as_str().unwrap_or("");
-                sqlx::query("DELETE FROM generated_clips WHERE id = ? AND task_id = ?")
-                    .bind(clip_id)
-                    .bind(task_id.to_string())
-                    .execute(&state.db).await.ok();
-                results.push(json!({"action": "delete", "clip_id": clip_id, "status": "applied"}));
-            }
-            "change_captions" => {
-                let clip_id = action["clip_id"].as_str().unwrap_or("");
-                let style = action["style"].as_str().unwrap_or("default");
-                // Update caption_template in task settings for re-render
-                results.push(json!({"action": "change_captions", "clip_id": clip_id, "style": style, "status": "applied"}));
-            }
-            "reframe" => {
-                let clip_id = action["clip_id"].as_str().unwrap_or("");
-                let preset = action["preset"].as_str().unwrap_or("talking_head");
-                results.push(json!({"action": "reframe", "clip_id": clip_id, "preset": preset, "status": "queued"}));
-            }
-            "boost_originality" => {
-                let clip_id = action["clip_id"].as_str().unwrap_or("");
-                let intensity = action["intensity"].as_str().unwrap_or("balanced");
-                results.push(json!({"action": "boost_originality", "clip_id": clip_id, "intensity": intensity, "status": "applied"}));
-            }
-            "add_meme" => {
-                let clip_id = action["clip_id"].as_str().unwrap_or("");
-                let mood = action["mood"].as_str().unwrap_or("funny");
-                results.push(json!({"action": "add_meme", "clip_id": clip_id, "mood": mood, "status": "queued"}));
-            }
-            "merge" => {
-                let ids = action["clip_ids"].as_array()
-                    .map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>())
-                    .unwrap_or_default();
-                results.push(json!({"action": "merge", "clip_ids": ids, "status": "queued"}));
-            }
-            "error" => {
-                let msg = action["message"].as_str().unwrap_or("Unknown error");
-                return Err((StatusCode::BAD_REQUEST, Json(json!({"error": msg}))));
-            }
-            _ => {
-                results.push(json!({"action": action_type, "status": "unknown_action"}));
-            }
+        if action_type == "error" {
+            let msg = action["message"].as_str().unwrap_or("Unknown error");
+            return Err((StatusCode::BAD_REQUEST, Json(json!({"error": msg}))));
         }
+        let outcome = apply_action(state, &task, action, &gemini_key, &gemini_model).await;
+        let mut result = json!({
+            "action": action_type,
+            "clip_id": action["clip_id"],
+            "status": if outcome.is_ok() { "applied" } else { "failed" },
+        });
+        if let Err(e) = outcome {
+            result["error"] = json!(e.to_string());
+        }
+        results.push(result);
     }
 
     Ok(Json(json!({
@@ -218,47 +180,72 @@ pub async fn execute_ai_edit(
     })))
 }
 
-async fn trim_clip_simple(
+async fn apply_action(
     state: &AppState,
-    task_id: &Uuid,
-    clip_id: &str,
-    start_offset: f64,
-    end_offset: f64,
+    task: &novaclip_db::Task,
+    action: &Value,
+    gemini_key: &str,
+    gemini_model: &str,
 ) -> anyhow::Result<()> {
-    let clip = sqlx::query_as::<_, novaclip_db::GeneratedClip>(
-        "SELECT * FROM generated_clips WHERE id = ? AND task_id = ?"
-    )
-    .bind(clip_id)
-    .bind(task_id.to_string())
-    .fetch_optional(&state.db)
-    .await?;
+    let db = &state.db;
+    let kind = action["action"].as_str().unwrap_or("unknown");
 
-    if let Some(clip) = clip {
-        let duration = clip.duration - start_offset - end_offset;
-        if duration <= 0.0 {
-            anyhow::bail!("Trim would produce empty clip");
-        }
-        let input = std::path::Path::new(&clip.file_path);
-        let parent = input.parent().unwrap_or(std::path::Path::new("."));
-        let output_name = format!("trim_{}.mp4", Uuid::new_v4().to_string().replace("-", ""));
-        let output_path = parent.join(&output_name);
+    if kind == "merge" {
+        let ids: Vec<String> = action["clip_ids"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|v| v.as_str()).map(String::from).collect())
+            .unwrap_or_default();
+        edit::merge(db, &task.id, &ids).await?;
+        return Ok(());
+    }
 
-        let status = tokio::process::Command::new("ffmpeg")
-            .args(["-y", "-ss", &start_offset.to_string(), "-i", &clip.file_path,
-                   "-t", &duration.to_string(), "-c:v", "libx264", "-crf", "18",
-                   "-preset", "fast", "-c:a", "aac", output_path.to_str().unwrap()])
-            .status().await?;
-
-        if status.success() {
-            sqlx::query(
-                "UPDATE generated_clips SET file_path = ?, filename = ?, duration = ?, updated_at = datetime('now') WHERE id = ?"
+    let clip = edit::get_clip(db, &task.id, action["clip_id"].as_str().unwrap_or("")).await?;
+    match kind {
+        "trim" => {
+            edit::trim(
+                db,
+                &clip,
+                action["start_offset"].as_f64().unwrap_or(0.0),
+                action["end_offset"].as_f64().unwrap_or(0.0),
             )
-            .bind(output_path.to_str().unwrap())
-            .bind(&output_name)
-            .bind(duration)
-            .bind(clip_id)
-            .execute(&state.db).await.ok();
+            .await?;
         }
+        "delete" => {
+            sqlx::query("DELETE FROM generated_clips WHERE id = ? AND task_id = ?")
+                .bind(&clip.id)
+                .bind(&task.id)
+                .execute(db)
+                .await?;
+        }
+        "change_captions" => {
+            let options = CaptionOptions {
+                template: Some(action["style"].as_str().unwrap_or("default").to_string()),
+                ..Default::default()
+            };
+            edit::recaption(db, task, &clip, options).await?;
+        }
+        "translate_captions" => {
+            let language = action["language"].as_str().unwrap_or("").to_string();
+            if language.is_empty() {
+                anyhow::bail!("No target language given");
+            }
+            let options = CaptionOptions {
+                translate: Some(Translation {
+                    language,
+                    model: gemini_model.to_string(),
+                    api_key: gemini_key.to_string(),
+                }),
+                ..Default::default()
+            };
+            edit::recaption(db, task, &clip, options).await?;
+        }
+        "boost_originality" => {
+            edit::boost(db, &clip, action["intensity"].as_str().unwrap_or("balanced")).await?;
+        }
+        "reframe" => {
+            edit::reframe(db, task, &clip, action["preset"].as_str().unwrap_or("talking_head")).await?;
+        }
+        other => anyhow::bail!("Unsupported action: {}", other),
     }
     Ok(())
 }

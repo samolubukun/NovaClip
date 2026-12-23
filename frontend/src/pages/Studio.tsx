@@ -7,7 +7,7 @@ import {
   User, Bot, Target, ShoppingBag, Link2
 } from "lucide-react";
 import { toast } from "sonner";
-import { api } from "../lib/api";
+import { api, API_BASE } from "../lib/api";
 import { GEMINI_MODELS, OPENROUTER_MODELS, type LlmProvider } from "../lib/llmModels";
 
 const TTS_PROVIDERS = [
@@ -127,7 +127,7 @@ export default function Studio() {
     setScriptError("");
     try {
       const apiKey = localStorage.getItem("novaclip_gemini_key") || localStorage.getItem("novaclip_openrouter_key") || "";
-      const res = await fetch("/studio/generate_script", {
+      const res = await fetch(`${API_BASE}/studio/generate_script`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -305,7 +305,7 @@ export default function Studio() {
     setShortsAnalyzeStatus("loading");
     try {
       const apiKey = localStorage.getItem("novaclip_gemini_key") || localStorage.getItem("novaclip_openrouter_key") || "";
-      const res = await fetch("/studio/analyze_product", {
+      const res = await fetch(`${API_BASE}/studio/analyze_product`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({

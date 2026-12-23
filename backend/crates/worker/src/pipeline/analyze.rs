@@ -139,13 +139,10 @@ pub async fn analyze_transcript(
             }
         });
 
-        let url = format!(
-            "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
-            target_model, api_key
-        );
+        let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent", target_model);
 
         let response = client
-            .post(&url)
+            .post(&url).header("x-goog-api-key", &*api_key)
             .json(&body)
             .timeout(std::time::Duration::from_secs(120))
             .send()

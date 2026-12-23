@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use tauri::{Manager, Emitter};
 use tauri_plugin_shell::ShellExt;
 
@@ -26,88 +28,82 @@ async fn check_backend_health(url: String) -> Result<bool, String> {
     }
 }
 
+/// Bundled files declared with "../" in tauri.conf.json are installed under "_up_".
+fn backend_resources(resource_dir: &Path) -> PathBuf {
+    resource_dir.join("_up_").join("backend")
+}
+
+fn venv_dir(app_data: &Path) -> PathBuf {
+    app_data.join("novaclip_reframe").join("venv")
+}
+
+fn venv_python(venv: &Path) -> PathBuf {
+    if cfg!(windows) {
+        venv.join("Scripts").join("python.exe")
+    } else {
+        venv.join("bin").join("python")
+    }
+}
+
+/// Create the Python environment on first launch. Runs in the background and is
+/// retried on the next launch until the dependencies have installed.
 fn ensure_venv(app: &tauri::AppHandle) {
-    // Zero-dep venv bootstrap: use bundled python embed if system python missing,
-    // create app_data/novaclip_reframe/venv on first launch and pip install reframe deps.
-    // This makes desktop "everything there" after first 2-min setup, installer stays ~300MB.
     let app_data = app.path().app_data_dir().unwrap_or_else(|_| std::env::temp_dir());
     let resource_dir = app.path().resource_dir().unwrap_or_else(|_| app_data.clone());
-    let venv_dir = app_data.join("novaclip_reframe").join("venv");
-    let venv_python = if cfg!(windows) {
-        venv_dir.join("Scripts").join("python.exe")
-    } else {
-        venv_dir.join("bin").join("python")
-    };
-    if venv_python.exists() {
-        tracing::info!("Venv already ready: {:?}", venv_python);
-        return;
-    }
-    // Find python to bootstrap: prefer bundled embed, then system python
-    let bundled_python = {
-        let candidates = [
-            resource_dir.join("python").join("python.exe"),
-            resource_dir.join("python").join("bin").join("python3"),
-            resource_dir.join("python").join("python"),
-            resource_dir.join("resources").join("python").join("python.exe"),
-        ];
-        candidates.into_iter().find(|p| p.exists())
-    };
-    let system_python = ["python3", "python"]
-        .iter()
-        .map(|bin| {
-            if cfg!(windows) {
-                // where python
-                std::process::Command::new("where").arg(bin).output()
-                    .ok().and_then(|o| String::from_utf8(o.stdout).ok())
-                    .and_then(|s| s.lines().next().map(|l| std::path::PathBuf::from(l.trim())))
-            } else {
-                std::process::Command::new("which").arg(bin).output()
-                    .ok().and_then(|o| String::from_utf8(o.stdout).ok())
-                    .map(|s| std::path::PathBuf::from(s.trim()))
-                    .filter(|p| p.exists())
-            }
-        })
-        .find(|p| p.is_some()).flatten();
+    std::thread::spawn(move || bootstrap_venv(&app_data, &resource_dir));
+}
 
-    let bootstrap = bundled_python.or(system_python);
-    let Some(py) = bootstrap else {
-        tracing::warn!("No python found for venv bootstrap (bundled nor system) — reframe will be disabled until python available");
+fn bootstrap_venv(app_data: &Path, resource_dir: &Path) {
+    let venv = venv_dir(app_data);
+    let ready_marker = venv.join(".deps_ok");
+    if ready_marker.exists() {
         return;
-    };
-    tracing::info!("Bootstrapping venv with {:?} -> {:?}", py, venv_dir);
-    let _ = std::fs::create_dir_all(venv_dir.parent().unwrap());
-    let out = std::process::Command::new(&py).arg("-m").arg("venv").arg(&venv_dir).output();
-    match out {
-        Ok(o) if o.status.success() => tracing::info!("venv created"),
-        Ok(o) => {
-            tracing::warn!("venv create failed: {}", String::from_utf8_lossy(&o.stderr));
-            return;
-        }
-        Err(e) => {
-            tracing::warn!("venv spawn failed: {}", e);
-            return;
+    }
+    let python = venv_python(&venv);
+    if !python.exists() {
+        let bundled = resource_dir.join("resources").join("python");
+        let base = [
+            bundled.join("python.exe"),
+            bundled.join("bin").join("python3"),
+        ]
+        .into_iter()
+        .find(|p| p.exists())
+        .unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "python" } else { "python3" }));
+
+        let _ = std::fs::create_dir_all(app_data.join("novaclip_reframe"));
+        match Command::new(&base).arg("-m").arg("venv").arg(&venv).output() {
+            Ok(o) if o.status.success() => tracing::info!("venv created"),
+            Ok(o) => {
+                tracing::warn!("venv create failed: {}", String::from_utf8_lossy(&o.stderr));
+                return;
+            }
+            Err(e) => {
+                tracing::warn!("No usable Python ({:?}): {}", base, e);
+                return;
+            }
         }
     }
-    // Ensure pip and install reframe deps (CPU torch to keep lite)
-    let pip = if cfg!(windows) { venv_dir.join("Scripts").join("pip.exe") } else { venv_dir.join("bin").join("pip") };
+
     let reqs = [
         "yt-dlp", "edge-tts", "gtts",
         "ultralytics>=8.3.0", "mediapipe==0.10.14", "numpy>=1.26",
         "opencv-python>=4.10.0.84", "scenedetect>=0.6.4", "lap>=0.5.12",
         "torch>=2.2", "torchvision>=0.17",
     ];
-    let mut cmd = std::process::Command::new(&pip);
-    cmd.arg("install").arg("--no-cache-dir").arg("--extra-index-url").arg("https://download.pytorch.org/whl/cpu");
-    for r in reqs { cmd.arg(r); }
-    // Run in background thread so UI not blocked
-    std::thread::spawn(move || {
-        tracing::info!("Installing reframe deps into venv (first launch, ~2min)...");
-        match cmd.output() {
-            Ok(o) if o.status.success() => tracing::info!("venv deps installed"),
-            Ok(o) => tracing::warn!("pip install failed: {}", String::from_utf8_lossy(&o.stderr)),
-            Err(e) => tracing::warn!("pip spawn failed: {}", e),
+    tracing::info!("Installing Python dependencies (first launch, takes a few minutes)...");
+    let result = Command::new(&python)
+        .args(["-m", "pip", "install", "--no-cache-dir"])
+        .args(["--extra-index-url", "https://download.pytorch.org/whl/cpu"])
+        .args(reqs)
+        .output();
+    match result {
+        Ok(o) if o.status.success() => {
+            let _ = std::fs::write(&ready_marker, "ok");
+            tracing::info!("Python dependencies installed");
         }
-    });
+        Ok(o) => tracing::warn!("pip install failed: {}", String::from_utf8_lossy(&o.stderr)),
+        Err(e) => tracing::warn!("pip spawn failed: {}", e),
+    }
 }
 
 fn spawn_backend(app: &tauri::AppHandle) {
@@ -119,48 +115,43 @@ fn spawn_backend(app: &tauri::AppHandle) {
 
     let _ = std::fs::create_dir_all(&output_dir);
     let _ = std::fs::create_dir_all(&temp_dir);
-    let _ = std::fs::create_dir_all(app_data.join("data"));
-    // Also ensure bundled ffmpeg is on PATH for sidecar
-    if let Ok(res) = app.path().resource_dir() {
-        let ffmpeg_candidates = [
-            res.join("ffmpeg"), res.join("ffmpeg.exe"),
-            res.join("bin").join("ffmpeg"), res.join("bin").join("ffmpeg.exe"),
-        ];
-        if let Some(ff) = ffmpeg_candidates.iter().find(|p| p.exists()) {
-            if let Some(dir) = ff.parent() {
-                let cur = std::env::var("PATH").unwrap_or_default();
-                let sep = if cfg!(windows) { ";" } else { ":" };
-                let new_path = format!("{}{}{}", dir.display(), sep, cur);
-                // SAFETY: single-threaded setup
-                unsafe { std::env::set_var("PATH", new_path); }
-                tracing::info!("Added bundled ffmpeg to PATH: {:?}", ff);
-            }
-        }
-        // Ensure venv bin is on PATH for sidecar python reframe
-        let venv_bin = app_data.join("novaclip_reframe").join("venv").join(if cfg!(windows) { "Scripts" } else { "bin" });
-        if venv_bin.exists() {
-            let cur = std::env::var("PATH").unwrap_or_default();
-            let sep = if cfg!(windows) { ";" } else { ":" };
-            let new_path = format!("{}{}{}", venv_bin.display(), sep, cur);
-            unsafe { std::env::set_var("PATH", new_path); }
-        }
+
+    let resources = backend_resources(&resource_dir);
+    let venv = venv_dir(&app_data);
+
+    // The sidecar needs ffmpeg/ffprobe (next to the app), the venv tools and,
+    // on Windows, libvosk.dll, without which it cannot start at all.
+    let mut path_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) {
+        path_dirs.push(dir);
     }
+    path_dirs.push(venv.join(if cfg!(windows) { "Scripts" } else { "bin" }));
+    if cfg!(windows) {
+        path_dirs.push(resources.join("models").join("vosk-win64-0.3.45"));
+    }
+    path_dirs.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
+    let path = std::env::join_paths(path_dirs).unwrap_or_default();
 
     // DATABASE_URL needs sqlite:// prefix with absolute path
     let db_url = format!("sqlite://{}?mode=rwc", db_path.to_string_lossy().replace('\\', "/"));
     let port = std::env::var("NOVACLIP_PORT").unwrap_or_else(|_| "8000".to_string());
 
     tracing::info!("Spawning novaclip-api sidecar: db_url={}, output={:?}, temp={:?}, port={}", db_url, output_dir, temp_dir, port);
-    tracing::info!("Resource dir: {:?}", resource_dir);
 
     let app_handle = app.clone();
     tauri::async_runtime::spawn(async move {
         let sidecar = match app_handle.shell().sidecar("novaclip-api") {
             Ok(s) => s
+                .current_dir(app_data.clone())
+                .env("PATH", path)
                 .env("DATABASE_URL", db_url)
                 .env("OUTPUT_DIR", output_dir.to_string_lossy().to_string())
                 .env("TEMP_DIR", temp_dir.to_string_lossy().to_string())
                 .env("PORT", port)
+                .env("NOVACLIP_VENV_DIR", venv)
+                .env("NOVACLIP_REFRAME_DIR", resources.join("novaclip_reframe"))
+                .env("NOVACLIP_SCRIPTS_DIR", &resources)
+                .env("VOSK_MODEL_PATH", resources.join("models").join("vosk-model-small-en-us-0.15"))
                 .env("CORS_ORIGINS", "http://localhost:5173,http://localhost:3000,tauri://localhost,https://tauri.localhost,http://tauri.localhost")
                 .env("RUST_LOG", "novaclip_api=info,novaclip_worker=info"),
             Err(e) => {

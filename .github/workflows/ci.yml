@@ -32,6 +32,12 @@ jobs:
         run: cargo check -p novaclip-api -p novaclip-worker
         working-directory: backend
 
+      - name: Backend tests
+        run: |
+          cargo test -p novaclip-api
+          cargo test -p novaclip-worker --lib --no-default-features
+        working-directory: backend
+
       - name: Frontend build (smoke)
         env:
           VITE_API_URL: http://127.0.0.1:8000

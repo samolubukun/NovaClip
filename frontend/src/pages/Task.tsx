@@ -459,9 +459,10 @@ export default function TaskPage() {
       const clipIds = task.clips.map(c => c.id);
       const result = await api.aiEdit(id, clipIds, msg);
       const actions = result.actions_applied?.map((a: any) =>
-        `${a.action} on ${a.clip_id?.slice(0,8) || "all"}: ${a.status}`
-      ).join("\n") || "Done";
-      setChatMessages(prev => [...prev, { role: "assistant", text: `Applied: ${actions}` }]);
+        `${a.action} on ${a.clip_id?.slice(0,8) || "all"}: ${a.status}${a.error ? ` (${a.error})` : ""}`
+      ).join("\n") || "Nothing to change";
+      setChatMessages(prev => [...prev, { role: "assistant", text: actions }]);
+      setTask(await api.getTask(id));
     } catch (e: any) {
       setChatMessages(prev => [...prev, { role: "assistant", text: `Error: ${e.message}` }]);
     } finally {

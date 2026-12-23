@@ -197,7 +197,7 @@ async fn run_director_stage(
     save_payload(db, task_id_str, payload).await?;
 
     sqlx::query(
-        "UPDATE tasks SET status = 'awaiting_approval', progress = 45, progress_message = 'Edit plan ready — review & approve to render', updated_at = datetime('now') WHERE id = ?"
+        "UPDATE tasks SET status = 'awaiting_approval', progress = 45, progress_message = 'Edit plan ready — review & approve to render', updated_at = datetime('now') WHERE id = ? AND cancel_requested = 0"
     )
     .bind(task_id_str)
     .execute(db)
@@ -1029,17 +1029,14 @@ async fn call_llm_json(cfg: &PipelineConfig, payload: &NovaEditPayload, system_p
         Ok(serde_json::from_str(clean).unwrap_or_else(|_| Value::Null))
     } else {
         let model = if provider.contains('/') || provider.is_empty() { DIRECTOR_DEFAULT_MODEL.to_string() } else { provider };
-        let url = format!(
-            "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
-            model, gemini_key
-        );
+        let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent", model);
         let body = json!({
             "systemInstruction": {"parts": [{"text": system_prompt}]},
             "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
             "generationConfig": {"temperature": 0.3, "responseMimeType": "application/json"}
         });
         let client = reqwest::Client::new();
-        let response = client.post(&url).json(&body).send().await.context("Gemini request failed")?;
+        let response = client.post(&url).header("x-goog-api-key", &*gemini_key).json(&body).send().await.context("Gemini request failed")?;
         let resp: Value = response.json().await.context("Failed to parse Gemini response")?;
         if let Some(err) = resp.pointer("/error/message").and_then(|v| v.as_str()) {
             anyhow::bail!("Gemini API error: {}", err);

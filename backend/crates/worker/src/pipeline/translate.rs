@@ -37,14 +37,11 @@ pub async fn translate_words(
         }
     });
 
-    let url = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
-        model, api_key
-    );
+    let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent", model);
 
     let client = reqwest::Client::new();
     let response = client
-        .post(&url)
+        .post(&url).header("x-goog-api-key", &*api_key)
         .json(&body)
         .timeout(std::time::Duration::from_secs(60))
         .send()

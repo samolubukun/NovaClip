@@ -47,6 +47,21 @@ console.log(`[setup-desktop] Sidecar copied: ${destBin}`);
 const devCopy = join(destDir, `novaclip-api${process.platform === "win32" ? ".exe" : ""}`);
 try { copyFileSync(srcBin, devCopy); console.log(`[setup-desktop] Dev copy: ${devCopy}`); } catch {}
 
+// ffmpeg and ffprobe are bundled next to the app; copy the local ones for dev builds.
+for (const tool of ["ffmpeg", "ffprobe"]) {
+  const ext = process.platform === "win32" ? ".exe" : "";
+  const dest = join(destDir, `${tool}-${triple}${ext}`);
+  if (existsSync(dest)) continue;
+  try {
+    const found = execSync(`${process.platform === "win32" ? "where" : "which"} ${tool}${ext}`)
+      .toString().split(/\r?\n/)[0].trim();
+    copyFileSync(found, dest);
+    console.log(`[setup-desktop] ${tool} copied: ${dest}`);
+  } catch {
+    console.warn(`[setup-desktop] ${tool} not found - put it at ${dest} before building`);
+  }
+}
+
 // Ensure frontend dist exists for quick check
 if (!existsSync(join(process.cwd(), "frontend", "dist"))) {
   console.log("[setup-desktop] Frontend dist missing - run `npm run build --prefix frontend`");

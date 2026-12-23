@@ -158,7 +158,7 @@ impl TtsEngine {
         let out_str = output.to_string_lossy().to_string();
 
         // Try python -m edge_tts (works with venv)
-        let status = Command::new("python")
+        let status = Command::new(self.python_bin())
             .arg("-m").arg("edge_tts")
             .arg("--text").arg(text)
             .arg("--voice").arg(v)
@@ -185,7 +185,7 @@ impl TtsEngine {
         }
 
         // Try venv python directly
-        let venv_edge = Path::new("novaclip_reframe").join("venv").join("Scripts").join("edge-tts.exe");
+        let venv_edge = crate::pipeline::paths::venv_bin("edge-tts");
         if venv_edge.exists() {
             let status = Command::new(&venv_edge)
                 .arg("--text").arg(text)
@@ -204,7 +204,7 @@ impl TtsEngine {
         let py_code = format!(
             "import sys; from gtts import gTTS; tts = gTTS(sys.argv[1]); tts.save(sys.argv[2])"
         );
-        let _ = Command::new("python").arg("-c").arg(&py_code).arg(text).arg(&out_str).status().await;
+        let _ = Command::new(self.python_bin()).arg("-c").arg(&py_code).arg(text).arg(&out_str).status().await;
         Ok(())
     }
 
@@ -252,16 +252,11 @@ impl TtsEngine {
     }
 
     fn edge_runner_script(&self) -> Option<PathBuf> {
-        let candidates = [
-            std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join("edge_tts_runner.py"),
-            PathBuf::from("edge_tts_runner.py"),
-        ];
-        candidates.into_iter().find(|p| p.exists())
+        Some(crate::pipeline::paths::script("edge_tts_runner.py")).filter(|p| p.exists())
     }
 
     fn python_bin(&self) -> PathBuf {
-        let venv_python = Path::new("novaclip_reframe").join("venv").join("Scripts").join("python.exe");
-        if venv_python.exists() { venv_python } else { PathBuf::from("python") }
+        crate::pipeline::paths::python()
     }
 
     /// Resolves an ElevenLabs voice ID or name against the free-tier allowlist.

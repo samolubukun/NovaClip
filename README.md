@@ -237,9 +237,9 @@ UI uses. Connect Claude Desktop, Cursor, or any MCP client.
 |---|---|
 | `process_video` | Submit a YouTube URL or uploaded video path for clipping → task UUID |
 | `get_job_status` | Poll task status/progress |
-| `list_clips` | List a completed task's clips with file URLs |
+| `list_clips` | List a task's clips with download URLs |
 | `get_quota` | Task count in the system |
-| `add_subtitles` | Burn styled captions (classic/karaoke) onto an existing clip |
+| `add_subtitles` | Restyle a clip's captions (classic/karaoke) |
 | `publish_clip` | Post a clip to YouTube/TikTok/Instagram via Upload-Post |
 | `create_shorts_video` | Kick off an AI Shorts task (script → actor → B-roll → render, optional auto-publish) |
 | `run_ai_edit` | Apply a natural-language edit to clips (trim/delete/captions/translate/merge…) |

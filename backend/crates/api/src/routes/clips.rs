@@ -94,6 +94,8 @@ async fn export_clip(
 
     let file = tokio::fs::File::open(&temp_output).await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
+    // The open handle keeps the data readable until the download finishes.
+    tokio::fs::remove_file(&temp_output).await.ok();
     let stream = tokio_util::io::ReaderStream::new(file);
     let body = axum::body::Body::from_stream(stream);
 
