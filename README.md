@@ -1,8 +1,6 @@
 <div align="center">
 
-<img src="frontend/public/logo.jpg" alt="NovaClip Logo" width="160" style="border-radius: 20px; box-shadow: 0 10px 30px rgba(0,0,0,0.5);" />
-
-# **NovaClip**
+<img src="docs/banner.png" alt="NovaClip: one toolkit for every kind of video" width="100%" />
 
 ### **One toolkit for every kind of video - clipping, AI creation, agentic editing, repurposing, and packaging.**
 
