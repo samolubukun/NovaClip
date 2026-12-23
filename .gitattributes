@@ -1,0 +1,3 @@
+# The landing page is one large HTML file with embedded screenshots.
+# Keep it out of GitHub's language statistics.
+landing/** linguist-documentation
