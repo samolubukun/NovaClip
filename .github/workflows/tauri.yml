@@ -164,7 +164,8 @@ jobs:
             fetch python.tar.gz "$PBS/20240726/cpython-3.11.9%2B20240726-x86_64-pc-windows-msvc-install_only.tar.gz"
             tar -xzf python.tar.gz -C src-tauri/resources/python --strip-components=1
             fetch ffmpeg.zip https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip
-            unzip -q ffmpeg.zip
+            # The runner may not have unzip; the tar that ships with Windows reads zip files.
+            "$SYSTEMROOT/System32/tar.exe" -xf ffmpeg.zip
             for tool in ffmpeg ffprobe; do
               cp "ffmpeg-master-latest-win64-gpl/bin/$tool.exe" "src-tauri/binaries/$tool-x86_64-pc-windows-msvc.exe"
             done
