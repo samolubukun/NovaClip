@@ -2,6 +2,7 @@ import { useState, useEffect } from "react";
 import { Link, useLocation } from "react-router-dom";
 import { History, Settings, Github, Scissors, Film, Wand2, Megaphone, Youtube } from "lucide-react";
 import { SettingsModal } from "./SettingsModal";
+import { GitHubStars } from "./GitHubStars";
 
 type Mode = "clipper" | "studio" | "novaedit" | "repurpose" | "youtube";
 
@@ -146,6 +147,7 @@ export default function Nav() {
             </Link>
             <a href="https://github.com/samolubukun/NovaClip" target="_blank" rel="noopener noreferrer" className="btn btn-secondary btn-sm" style={{ display: "flex", alignItems: "center", gap: "0.4rem" }}>
               <Github size={15} /> GitHub
+              <GitHubStars />
             </a>
           </div>
         </div>

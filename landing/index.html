@@ -1087,6 +1087,8 @@
     }
     @media (max-width: 560px) { .mock { height: 360px; zoom: 0.74; max-width: none; height: 470px; } }
     @media (prefers-reduced-motion: reduce) { .phone, .chip, .cap span, .bar b { animation: none; } }
+    .gh-stars { font-variant-numeric: tabular-nums; padding-left: 8px; border-left: 1px solid var(--line-2); }
+    .gh-stars::before { content: "\2605  "; color: var(--accent); }
   </style>
 </head>
 <body>
@@ -1108,6 +1110,7 @@
         <a class="nav-gh" href="https://github.com/samolubukun/NovaClip" target="_blank" rel="noopener noreferrer">
           <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5A11.5 11.5 0 0 0 .5 12a11.5 11.5 0 0 0 7.86 10.92c.58.11.79-.25.79-.55v-2.16c-3.2.7-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.23-1.28-5.23-5.67 0-1.25.45-2.27 1.18-3.07-.12-.29-.51-1.46.11-3.04 0 0 .97-.31 3.16 1.17a10.9 10.9 0 0 1 5.76 0c2.2-1.48 3.16-1.17 3.16-1.17.62 1.58.23 2.75.11 3.04.74.8 1.18 1.82 1.18 3.07 0 4.4-2.69 5.38-5.25 5.66.41.36.78 1.06.78 2.14v3.17c0 .31.21.67.8.55A11.5 11.5 0 0 0 23.5 12 11.5 11.5 0 0 0 12 .5Z"/></svg>
           <span>GitHub</span>
+          <span class="gh-stars" hidden></span>
         </a>
         <a class="btn btn-primary btn-sm" href="#download">Download</a>
         <button class="menu-btn" id="menuBtn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="mobileNav">
@@ -1145,6 +1148,7 @@
             <a class="btn btn-outline btn-lg" href="https://github.com/samolubukun/NovaClip" target="_blank" rel="noopener noreferrer">
               <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5A11.5 11.5 0 0 0 .5 12a11.5 11.5 0 0 0 7.86 10.92c.58.11.79-.25.79-.55v-2.16c-3.2.7-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.23-1.28-5.23-5.67 0-1.25.45-2.27 1.18-3.07-.12-.29-.51-1.46.11-3.04 0 0 .97-.31 3.16 1.17a10.9 10.9 0 0 1 5.76 0c2.2-1.48 3.16-1.17 3.16-1.17.62 1.58.23 2.75.11 3.04.74.8 1.18 1.82 1.18 3.07 0 4.4-2.69 5.38-5.25 5.66.41.36.78 1.06.78 2.14v3.17c0 .31.21.67.8.55A11.5 11.5 0 0 0 23.5 12 11.5 11.5 0 0 0 12 .5Z"/></svg>
               <span>View on GitHub</span>
+              <span class="gh-stars" hidden></span>
             </a>
           </div>
 
@@ -1700,6 +1704,30 @@
         }, { rootMargin: '-45% 0px -50% 0px' });
         document.querySelectorAll('section[id]').forEach((el) => spy.observe(el));
       }
+
+      // Live GitHub star count, cached for an hour. Stays hidden if it can't be fetched.
+      (async () => {
+        const KEY = 'nova_github_stars';
+        const show = (n) => document.querySelectorAll('.gh-stars').forEach((el) => {
+          el.textContent = n.toLocaleString('en-US');
+          el.setAttribute('aria-label', `${n} stars`);
+          el.hidden = false;
+        });
+        let cached = null;
+        try { cached = JSON.parse(localStorage.getItem(KEY)); } catch {}
+        if (cached && typeof cached.count === 'number') {
+          show(cached.count);
+          if (Date.now() - cached.at < 3600000) return;
+        }
+        try {
+          const res = await fetch('https://api.github.com/repos/samolubukun/NovaClip');
+          if (!res.ok) return;
+          const count = (await res.json()).stargazers_count;
+          if (typeof count !== 'number') return;
+          show(count);
+          localStorage.setItem(KEY, JSON.stringify({ count, at: Date.now() }));
+        } catch {}
+      })();
 
       // Mobile nav
       const menuBtn = document.getElementById('menuBtn');
